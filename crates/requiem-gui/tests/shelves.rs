@@ -33,8 +33,8 @@ mod mac {
     use objc2::runtime::AnyObject;
     use objc2::{ClassType, MainThreadOnly, Message, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView,
-        NSWindow, NSWindowStyleMask,
+        NSApplication, NSBackingStoreType, NSButton, NSEvent, NSEventModifierFlags, NSEventType,
+        NSView, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
     use requiem_core::{Collection, CollectionId, CollectionKind, Item, ProviderId, Shelf};
@@ -93,6 +93,37 @@ mod mac {
 
     fn cards(views: &Views, row: usize) -> Vec<(usize, *const NSView)> {
         views[row].1.iter().map(|(i, c)| (*i, ptr(c))).collect()
+    }
+
+    /// `parent`'s subviews, checked to be in reading order: by their middles top to bottom,
+    /// then left to right along a line, in a flipped view. VoiceOver reads them in this order.
+    fn in_reading_order(parent: &NSView) -> Vec<*const NSView> {
+        let subs: Vec<Retained<NSView>> = parent.subviews().iter().collect();
+        let at = |v: &NSView| {
+            let f = v.frame();
+            ((f.origin.y + f.size.height / 2.0).round(), f.origin.x)
+        };
+        for pair in subs.windows(2) {
+            assert!(
+                at(&pair[0]) <= at(&pair[1]),
+                "subviews out of reading order: {:?} before {:?}",
+                at(&pair[0]),
+                at(&pair[1])
+            );
+        }
+        subs.iter().map(ptr).collect()
+    }
+
+    /// The accessibility children of `parent` among `of`, in the order VoiceOver reads them.
+    fn read_order(parent: &NSView, of: &[*const NSView]) -> Vec<*const NSView> {
+        // SAFETY: `accessibilityChildren` returns an array of objects, or nil.
+        let kids: Option<Retained<objc2_foundation::NSArray>> =
+            unsafe { msg_send![parent, accessibilityChildren] };
+        kids.expect("accessibility children")
+            .iter()
+            .map(|k| Retained::as_ptr(&k).cast::<NSView>())
+            .filter(|k| of.contains(k))
+            .collect()
     }
 
     fn page_frame() -> NSRect {
@@ -214,6 +245,19 @@ mod mac {
             !after[0].1.is_empty(),
             "the shelf moved to the top is blank"
         );
+        // VoiceOver reads the shelves in their new order.
+        let doc = shelves.view.documentView().expect("the page's document");
+        let subs = in_reading_order(&doc);
+        let rows: Vec<*const NSView> = after
+            .iter()
+            .map(|(s, _)| Retained::as_ptr(s).cast::<NSView>())
+            .collect();
+        let at: Vec<usize> = rows
+            .iter()
+            .map(|r| subs.iter().position(|s| s == r).expect("a row's view"))
+            .collect();
+        assert!(at.is_sorted(), "rows listed out of order: {at:?}");
+        assert_eq!(read_order(&doc, &rows), rows);
         println!("shelves: a reorder keeps every row and fills those on the page");
     }
 
@@ -373,6 +417,14 @@ mod mac {
             })
             .collect();
         editor.set(&rows, false);
+        // SAFETY: a superview holds its subviews, so it is alive while the row is in it.
+        let list = unsafe { editor.row_views()[0].superview() }.expect("the editor's list");
+        // The rows' views, listed and read in the rows' order.
+        let listed = |editor: &HomeEditor| {
+            let rows: Vec<*const NSView> = editor.row_views().iter().map(ptr).collect();
+            assert_eq!(in_reading_order(&list), rows, "rows listed out of order");
+            assert_eq!(read_order(&list, &rows), rows, "rows read out of order");
+        };
         let order = |keys: &[&str]| keys.iter().map(|t| feed(t)).collect::<Vec<_>>();
         let take = || std::mem::take(&mut *sent.borrow_mut());
         let at_slots = |editor: &HomeEditor| {
@@ -404,6 +456,7 @@ mod mac {
         );
         assert_eq!(editor.order(), order(&["B", "C", "A", "D"]));
         at_slots(&editor);
+        listed(&editor);
 
         // Up to the top.
         let up = 3.0 * PITCH;
@@ -420,6 +473,7 @@ mod mac {
             }]
         );
         assert_eq!(editor.order(), order(&["D", "B", "C", "A"]));
+        listed(&editor);
 
         // Far past the end stops at the last place.
         press(
@@ -450,6 +504,7 @@ mod mac {
         );
         assert!(take().is_empty());
         at_slots(&editor);
+        listed(&editor);
 
         // Esc while dragging puts the row back.
         let app = NSApplication::sharedApplication(mtm);
@@ -471,6 +526,40 @@ mod mac {
         assert!(take().is_empty());
         assert_eq!(editor.order(), order(&["B", "C", "A", "D"]));
         at_slots(&editor);
+        listed(&editor);
+
+        // VoiceOver's press acts, and says so; a disabled Reset neither.
+        let press_ax = |label: &str| -> bool {
+            let mut stack: Vec<Retained<NSView>> = vec![editor.view.clone()];
+            while let Some(v) = stack.pop() {
+                stack.extend(v.subviews().iter());
+                let Some(b) = v.downcast_ref::<NSButton>() else {
+                    continue;
+                };
+                let cell = b.cell().expect("a button's cell");
+                // SAFETY: `accessibilityLabel` returns a string, or nil.
+                let name: Option<Retained<NSString>> =
+                    unsafe { msg_send![&*cell, accessibilityLabel] };
+                let title = b.title().to_string();
+                if name.map(|n| n.to_string()).as_deref() == Some(label) || title == label {
+                    // SAFETY: `accessibilityPerformPress` takes nothing and returns a BOOL.
+                    return unsafe { msg_send![&*cell, accessibilityPerformPress] };
+                }
+            }
+            panic!("no button {label}");
+        };
+        assert!(press_ax("Hide A"));
+        assert_eq!(
+            take(),
+            vec![Intent::SetShelfHidden {
+                key: feed("A"),
+                hidden: true
+            }]
+        );
+        assert!(press_ax("Done"));
+        assert_eq!(take(), vec![Intent::CustomizeHome(false)]);
+        assert!(!press_ax("Reset"));
+        assert!(take().is_empty());
         println!("home editor: a mouse drag moves a shelf, and Esc puts it back");
         window.close();
     }

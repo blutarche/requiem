@@ -8,15 +8,18 @@ use std::time::{Duration, Instant};
 
 use block2::{RcBlock, StackBlock};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, Bool, Sel};
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
+use objc2::{
+    AnyThread, ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class,
+    msg_send,
+};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityButtonRole,
     NSAccessibilityLinkRole, NSAccessibilityPostNotificationWithUserInfo,
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAccessibilitySliderRole,
     NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
-    NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBezierPath, NSButton,
+    NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSBezierPath, NSButton, NSCell,
     NSCellImagePosition, NSColor, NSControl, NSCursor, NSEvent, NSEventMask,
     NSEventTrackingRunLoopMode, NSEventType, NSFocusRingType, NSFont, NSImage, NSImageScaling,
     NSImageView, NSLineBreakMode, NSResponder, NSTextAlignment, NSTextField, NSTrackingArea,
@@ -25,8 +28,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
-    MainThreadMarker, NSAttributedString, NSDate, NSDictionary, NSMutableCopying, NSNotification,
-    NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
+    MainThreadMarker, NSArray, NSAttributedString, NSDate, NSDictionary, NSMutableCopying,
+    NSNotification, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 use objc2_quartz_core::{
     CAMediaTiming, CAMediaTimingFunction, CATransaction, CATransition, kCATransitionFade,
@@ -194,6 +197,23 @@ pub fn animate(
     });
     let done = RcBlock::new(done);
     NSAnimationContext::runAnimationGroup_completionHandler(&group, Some(&done));
+}
+
+/// Orders `parent`'s subviews as `order`, then the rest as they were. VoiceOver reads
+/// subviews in this order, so views moved on screen must move here too. Views stay in their
+/// window; nothing changes when the order already holds.
+pub fn restack(parent: &NSView, order: &[Retained<NSView>]) {
+    let now = parent.subviews();
+    let mut want: Vec<Retained<NSView>> = order
+        .iter()
+        .filter(|v| now.containsObject(v))
+        .cloned()
+        .collect();
+    want.extend(now.iter().filter(|v| !order.contains(v)));
+    if now.iter().eq(want.iter().cloned()) {
+        return;
+    }
+    parent.setSubviews(&NSArray::from_retained_slice(&want));
 }
 
 /// Cross-fades `view` from how it looks now to how the changes made next leave it.
@@ -556,6 +576,44 @@ pub fn track_hover(v: &NSView, extra: NSTrackingAreaOptions) {
     v.addTrackingArea(&area);
 }
 
+// The crate's objc2-app-kit features leave these two out; a cell subclass needs them.
+extern_class!(
+    // SAFETY: NSActionCell's superclass is NSCell, used on the main thread only.
+    #[unsafe(super(NSCell, objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NSActionCell"]
+    struct ActionCell;
+);
+
+extern_class!(
+    // SAFETY: NSButtonCell's superclass is NSActionCell, used on the main thread only.
+    #[unsafe(super(ActionCell, NSCell, objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NSButtonCell"]
+    struct ButtonCell;
+);
+
+define_class!(
+    /// A `HoverButton`'s cell, which is its accessibility element.
+    // SAFETY: NSButtonCell has no subclassing requirements; no Drop impl.
+    #[unsafe(super(ButtonCell, ActionCell, NSCell, objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct HoverCell;
+
+    impl HoverCell {
+        /// NSButtonCell's own sends the action but answers NO, which VoiceOver reads as a
+        /// failed press.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            // SAFETY: the control view is the button that owns the cell, alive while it is.
+            let button = unsafe { self.controlView() };
+            button
+                .and_then(|v| v.downcast::<HoverButton>().ok())
+                .is_some_and(|b| b.press())
+        }
+    }
+);
+
 pub struct ButtonIvars {
     normal: Option<Retained<NSColor>>,
     hover: Retained<NSColor>,
@@ -593,6 +651,11 @@ define_class!(
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
+        }
+
+        #[unsafe(method(cellClass))]
+        fn cell_class() -> &'static AnyClass {
+            HoverCell::class()
         }
 
         /// Also called when an ancestor is hidden. A hidden view gets no `mouseExited:`, so
@@ -772,6 +835,15 @@ impl HoverButton {
             self.clear_hover();
         }
         self.setHidden(!shown);
+    }
+
+    /// Sends the action, as a click would; says whether it went.
+    fn press(&self) -> bool {
+        if !self.isEnabled() || self.isHiddenOrHasHiddenAncestor() {
+            return false;
+        }
+        // SAFETY: the action and target are the ones `set_action` gave the button.
+        unsafe { self.sendAction_to(self.action(), self.target().as_deref()) }
     }
 
     fn clear_hover(&self) {

@@ -1531,6 +1531,14 @@ impl Shelves {
                 Some(&outer),
             );
         }
+        let mut order: Vec<Retained<NSView>> = Vec::new();
+        order.extend(self.lead.borrow().as_ref().map(|l| l.view.clone()));
+        for row in &rows {
+            let views: [&NSView; 4] = [&row.title, &row.back, &row.forward, &row.scroll];
+            order.extend(views.map(objc2::Message::retain));
+        }
+        order.extend(self.footer.borrow().as_ref().map(|f| f.view.clone()));
+        widgets::restack(&self.doc, &order);
         *self.rows.borrow_mut() = rows;
         for row in self.rows.borrow().iter() {
             row.clamp_scroll();

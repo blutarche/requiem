@@ -565,9 +565,14 @@ impl Inner {
             .filter(|(v, f)| v.frame() != *f)
             .collect();
         drop(rows);
+        let settle = drag.is_none();
         if moves.is_empty() {
+            if settle {
+                self.restack();
+            }
             return;
         }
+        let editor = self.list.ivars().editor.borrow().clone();
         let duration = if animated && !widgets::reduce_motion() {
             widgets::motion(SLIDE)
         } else {
@@ -582,8 +587,28 @@ impl Inner {
                     v.animator().setFrame(*f);
                 }
             },
-            || {},
+            // Once settled, so a dropped row slides in over its neighbours.
+            move || {
+                if let Some(editor) = settle.then(|| editor.upgrade()).flatten() {
+                    editor.restack();
+                }
+            },
         );
+    }
+
+    /// Puts the rows' views in the rows' order, the order VoiceOver reads them in; a lifted
+    /// row keeps its place on top.
+    fn restack(&self) {
+        if self.dragging.get() {
+            return;
+        }
+        let order: Vec<Retained<NSView>> = self
+            .rows
+            .borrow()
+            .iter()
+            .map(|p| Retained::into_super(p.view.clone()))
+            .collect();
+        widgets::restack(&self.list, &order);
     }
 
     fn new_row(self: &Rc<Self>, row: &EditorRow, frame: NSRect) -> RowParts {
