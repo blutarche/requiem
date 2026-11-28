@@ -1089,7 +1089,9 @@ pub fn run(args: Args) {
                 ui.shelves.page(row, true);
             }
         }
-        View::HomeSpotify | View::HomeSignedOut => ui.show(AppView::Home),
+        View::HomeSpotify | View::HomeSignedOut | View::HomeArranged | View::HomeCustomize => {
+            ui.show(AppView::Home)
+        }
         View::Library | View::LibrarySignedOut | View::LibraryUnavailable | View::SignIn => {
             ui.show(AppView::Library)
         }

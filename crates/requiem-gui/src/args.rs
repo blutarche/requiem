@@ -15,7 +15,7 @@ usage: requiem-gui [--demo] [--smoke] [--snapshot <png>] [--view <view>] [--size
                      and its covers have loaded (20 s at most); exits 1 if the page fails
   --view <view>      the view shown at start: home (default), search, library, queue,
                      settings or palette; with --demo also home-scrolled, home-shelf-paged,
-                     home-spotify, home-signed-out, collection, now-playing, now-playing-empty,
+                     home-spotify, home-signed-out, home-arranged, home-customize, collection, now-playing, now-playing-empty,
                      now-playing-last, library-signed-out, library-unavailable, signin,
                      settings-session, empty, disconnected, toast, out-of-date,
                      update-ready, update-failed, not-updatable, up-to-date, search-albums,
@@ -44,6 +44,11 @@ pub enum View {
     HomeSpotify,
     /// Demo only: Home with both accounts signed out.
     HomeSignedOut,
+    /// Demo only: Home with a saved layout: a pinned playlist on top, the liked songs moved to
+    /// the bottom, and one shelf hidden.
+    HomeArranged,
+    /// Demo only: Home's Customize editor open over that layout.
+    HomeCustomize,
     /// Demo only: a playlist's tracks, opened from the Library.
     Collection,
     /// Demo only: a playlist's tracks with its ninth playing.
@@ -102,7 +107,7 @@ pub enum View {
 }
 
 impl View {
-    const NAMES: [(&str, View); 37] = [
+    const NAMES: [(&str, View); 39] = [
         ("home", View::Home),
         ("search", View::Search),
         ("library", View::Library),
@@ -113,6 +118,8 @@ impl View {
         ("home-shelf-paged", View::HomeShelfPaged),
         ("home-spotify", View::HomeSpotify),
         ("home-signed-out", View::HomeSignedOut),
+        ("home-arranged", View::HomeArranged),
+        ("home-customize", View::HomeCustomize),
         ("collection", View::Collection),
         ("collection-playing", View::CollectionPlaying),
         ("now-playing", View::NowPlaying),
@@ -374,6 +381,8 @@ mod tests {
             ("home-shelf-paged", View::HomeShelfPaged),
             ("home-spotify", View::HomeSpotify),
             ("home-signed-out", View::HomeSignedOut),
+            ("home-arranged", View::HomeArranged),
+            ("home-customize", View::HomeCustomize),
             ("collection", View::Collection),
             ("collection-playing", View::CollectionPlaying),
             ("now-playing", View::NowPlaying),

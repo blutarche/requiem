@@ -13,7 +13,7 @@ use requiem_ipc::{UpdateState, UpdateStatus};
 use crate::args::View;
 use crate::vm::{
     BANNER_GRACE, BUFFERING_DELAY, Intent, Link, LinkError, List, Place, SearchChip, Service,
-    ServiceFilter, Vm,
+    ServiceFilter, ShelfKey, Vm,
 };
 
 pub const QUERY: &str = "night drive";
@@ -1147,7 +1147,8 @@ fn run_intent(vm: &mut Vm, daemon: &mut Daemon, intent: Intent) {
 
 /// `start`, staged for a demo-only `view`: `Empty` skips the search; `Disconnected`,
 /// `OutOfDate`, `Toast` and the update views add their banner or toast; the Library views and
-/// `HomeSignedOut` set the account; `HomeSpotify` filters Home to Spotify; `SettingsSession`
+/// `HomeSignedOut` set the account; `HomeSpotify` filters Home to Spotify; `HomeArranged` pins a playlist, moves the liked
+/// songs last and hides the playlists shelf, and `HomeCustomize` opens the editor over that; `SettingsSession`
 /// opens YouTube Music's session form in Settings; `CollectionPlaying` plays the playlist's
 /// ninth track; `NowPlayingEmpty` stops playback;
 /// `NowPlayingLast` plays the queue's last track; `SearchAlbums`, `SearchSongs` and
@@ -1222,6 +1223,25 @@ pub fn start_in(view: View) -> (Vm, Daemon) {
         View::HomeSpotify => {
             run_intent(&mut vm, &mut daemon, Intent::Visit(Place::Home));
             vm.intent(Intent::SetFilter(ServiceFilter::Only(Service::Spotify)));
+        }
+        View::HomeArranged | View::HomeCustomize => {
+            run_intent(&mut vm, &mut daemon, Intent::Visit(Place::Home));
+            let feed = |title: &str| ShelfKey::Feed {
+                title: title.into(),
+                nth: 0,
+            };
+            vm.intent(Intent::PinToHome(collection()));
+            vm.intent(Intent::MoveShelf {
+                key: feed(HOME_LIKED),
+                to: usize::MAX,
+            });
+            vm.intent(Intent::SetShelfHidden {
+                key: feed(HOME_PLAYLISTS),
+                hidden: true,
+            });
+            if view == View::HomeCustomize {
+                vm.intent(Intent::CustomizeHome(true));
+            }
         }
         View::Library | View::LibrarySignedOut | View::LibraryUnavailable | View::SignIn => {
             run_intent(&mut vm, &mut daemon, Intent::Visit(Place::Library));
@@ -1397,6 +1417,27 @@ mod tests {
                 shelf.title
             );
         }
+    }
+
+    #[test]
+    fn the_demo_arranges_home_for_its_arranged_and_customize_views() {
+        let (vm, _) = start_in(View::HomeArranged);
+        let shelves = vm.ui().shown_home();
+        let titles: Vec<&str> = shelves.iter().map(|s| &*s.title).collect();
+        assert!(titles[0].starts_with("Pinned"), "{titles:?}");
+        assert_eq!(titles.last(), Some(&HOME_LIKED));
+        assert!(!titles.contains(&HOME_PLAYLISTS), "{titles:?}");
+        assert!(!vm.ui().home_editing());
+
+        let (vm, _) = start_in(View::HomeCustomize);
+        assert!(vm.ui().home_editing());
+        let rows = vm.ui().home_editor();
+        let hidden: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.hidden)
+            .map(|r| &*r.title)
+            .collect();
+        assert_eq!(hidden, [HOME_PLAYLISTS]);
     }
 
     #[test]
