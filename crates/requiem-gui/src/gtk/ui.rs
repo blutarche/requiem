@@ -12,6 +12,7 @@ use gtk::{gdk, gio, glib};
 use requiem_core::{Collection, CollectionId, CollectionKind, Item, ProviderId, Shelf, Track};
 use requiem_ipc::UpdateRequest;
 
+use super::editor::Editor;
 use super::grid::CoverGrid;
 use super::icons::{self, Icon};
 use super::pages::{
@@ -31,9 +32,9 @@ use crate::view::{
 };
 use crate::vm::{
     self, AccountRow, AccountRowState, Appearance, Banner, CollectionPage, Controls, Dirty,
-    HomeView, Intent, LibraryChip, LibrarySort, LibraryView, List, PageView, PaletteAction, Place,
-    QueueEdit, SearchBody, SearchChip, SearchView, Selection, Service, ServiceFilter, Toast,
-    UiState, Vm,
+    EditorRow, HomeView, Intent, LibraryChip, LibrarySort, LibraryView, List, PageView,
+    PaletteAction, Place, QueueEdit, SearchBody, SearchChip, SearchView, Selection, Service,
+    ServiceFilter, ShelfKey, Toast, UiState, Vm,
 };
 
 thread_local! {
@@ -133,6 +134,7 @@ pub struct Ui {
     home_state: EmptyState,
     /// The service Home's shelves on screen are shown for, while they show.
     home_shown: Cell<Option<Option<Service>>>,
+    editor: Editor,
 
     search: gtk::Entry,
     status: gtk::Label,
@@ -230,9 +232,24 @@ impl Ui {
         // Home.
         let shelves = Shelves::new(Surface::Home);
         let home_state = EmptyState::new();
+        let customize = icons::button(Some(Icon::Sliders), "Customize Home", &["quiet"]);
+        customize.set_halign(gtk::Align::Start);
+        // The icon lines up with the shelves' titles; the gap above is the shelves' own.
+        customize.set_margin_start(PAD - 8);
+        customize.set_margin_top(4);
+        customize.set_focus_on_click(false);
+        if let Some(b) = customize.child().and_downcast::<gtk::Box>() {
+            b.set_halign(gtk::Align::Start);
+        }
+        customize.connect_clicked(|_| {
+            with(|ui| ui.customize_home(true));
+        });
+        shelves.set_tail(Some(customize.upcast()));
+        let editor = Editor::new();
         let home_stack = stack();
         home_stack.add_named(&shelves.root, Some("shelves"));
         home_stack.add_named(&home_state.root, Some("state"));
+        home_stack.add_named(&editor.root, Some("editor"));
         pages.add_named(&home_stack, Some("home"));
 
         // Search.
@@ -420,6 +437,7 @@ impl Ui {
             shelves,
             home_state,
             home_shown: Cell::new(None),
+            editor,
             search,
             status,
             search_chips,
@@ -836,7 +854,7 @@ impl Ui {
             PaletteAction::ClearQueue => self.edit_queue(QueueEdit::Clear),
             PaletteAction::CustomizeHome => {
                 self.show(AppView::Home);
-                self.intent(Intent::CustomizeHome(true));
+                self.customize_home(true);
             }
         }
     }
@@ -885,6 +903,176 @@ impl Ui {
         if !self.demo() {
             prefs::save_library_sort(sort);
         }
+    }
+
+    /// A change to Home's arrangement: shown at once, and kept for the next launch unless a
+    /// demo.
+    fn arrange(&self, intent: Intent) {
+        self.run(intent);
+        if !self.demo() {
+            prefs::save_home_layout(self.vm.borrow().ui().home_layout());
+        }
+    }
+
+    /// Moves a Home shelf to row `to` of the editor, as a drop there does.
+    pub fn move_shelf(&self, key: ShelfKey, to: usize) {
+        self.arrange(Intent::MoveShelf { key, to });
+    }
+
+    pub fn move_shelf_by(&self, key: ShelfKey, delta: isize) {
+        self.arrange(Intent::MoveShelfBy { key, delta });
+    }
+
+    pub fn set_shelf_hidden(&self, key: ShelfKey, hidden: bool) {
+        self.arrange(Intent::SetShelfHidden { key, hidden });
+    }
+
+    pub fn toggle_shelf_hidden(&self, key: ShelfKey) {
+        let hidden = self.vm.borrow().ui().home_layout().hidden.contains(&key);
+        self.set_shelf_hidden(key, !hidden);
+    }
+
+    pub fn reset_home_layout(&self) {
+        self.arrange(Intent::ResetHomeLayout);
+    }
+
+    /// Shows every hidden shelf again: the all-hidden page's Show All.
+    pub fn show_all_shelves(&self) {
+        let hidden: Vec<ShelfKey> = self
+            .vm
+            .borrow()
+            .ui()
+            .home_editor()
+            .into_iter()
+            .filter(|r| r.hidden)
+            .map(|r| r.key)
+            .collect();
+        for key in hidden {
+            self.run(Intent::SetShelfHidden { key, hidden: false });
+        }
+        if !self.demo() {
+            prefs::save_home_layout(self.vm.borrow().ui().home_layout());
+        }
+    }
+
+    /// Opens or closes Home's Customize editor.
+    pub fn customize_home(&self, open: bool) {
+        self.run(Intent::CustomizeHome(open));
+        if open {
+            // The editor's keys go through the window's, which a focused button would take.
+            GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        }
+    }
+
+    /// The menu item that pins `collection` to Home, or unpins it once pinned.
+    pub fn pin_item(&self, collection: &Collection) -> widgets::MenuItem {
+        let pinned = self.vm.borrow().ui().is_pinned(&collection.id);
+        let c = collection.clone();
+        let label = if pinned {
+            "Unpin from Home"
+        } else {
+            "Pin to Home"
+        };
+        (
+            label.into(),
+            true,
+            Box::new(move || {
+                with(|ui| {
+                    if pinned {
+                        ui.arrange(Intent::UnpinFromHome(c.id.clone()));
+                    } else {
+                        ui.arrange(Intent::PinToHome(c.clone()));
+                    }
+                });
+            }),
+        )
+    }
+
+    /// The right-click on Home's shelf `shelf`'s title: its moves, Hide, and Customize Home.
+    pub fn shelf_menu(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64, shelf: usize) {
+        let (key, title, at, n) = {
+            let vm = self.vm.borrow();
+            let ui = vm.ui();
+            let Some(key) = ui.shown_home_keys().into_iter().nth(shelf) else {
+                return;
+            };
+            let rows = ui.home_editor();
+            let Some(at) = rows.iter().position(|r| r.key == key) else {
+                return;
+            };
+            (key, rows[at].title.clone(), at, rows.len())
+        };
+        let item = |label: &str, on: bool, delta: isize| -> widgets::MenuItem {
+            let k = key.clone();
+            (
+                label.into(),
+                on,
+                Box::new(move || {
+                    with(|ui| ui.move_shelf_by(k.clone(), delta));
+                }),
+            )
+        };
+        let (up, down) = (at > 0, at + 1 < n);
+        let moves = vec![
+            item("Move Up", up, -1),
+            item("Move Down", down, 1),
+            item("Move to Top", up, isize::MIN),
+            item("Move to Bottom", down, isize::MAX),
+        ];
+        let hide: widgets::MenuItem = (
+            format!("Hide \u{201c}{title}\u{201d}"),
+            true,
+            Box::new(move || {
+                with(|ui| ui.set_shelf_hidden(key.clone(), true));
+            }),
+        );
+        let customize: widgets::MenuItem = (
+            "Customize Home\u{2026}".into(),
+            true,
+            Box::new(|| {
+                with(|ui| ui.customize_home(true));
+            }),
+        );
+        widgets::popup_sections(widget, x, y, vec![moves, vec![hide], vec![customize]]);
+    }
+
+    /// The editor's keys: true when handled, false to leave a key to the focused button,
+    /// `None` for keys it does not take.
+    fn editor_key(&self, key: gdk::Key, alt: bool, shift: bool, on_button: bool) -> Option<bool> {
+        use gdk::Key;
+        let selected = self.editor.selected();
+        match key {
+            Key::Escape => {
+                if !self.editor.cancel_drag() {
+                    self.customize_home(false);
+                }
+            }
+            Key::Return | Key::KP_Enter | Key::space if on_button => return Some(false),
+            Key::Return | Key::KP_Enter => self.customize_home(false),
+            Key::space => {
+                if let Some(k) = selected {
+                    self.toggle_shelf_hidden(k);
+                }
+            }
+            Key::Up | Key::KP_Up | Key::Down | Key::KP_Down => {
+                let down = matches!(key, Key::Down | Key::KP_Down);
+                match (alt, selected) {
+                    (true, Some(k)) => {
+                        let delta = match (shift, down) {
+                            (true, true) => isize::MAX,
+                            (true, false) => isize::MIN,
+                            (false, true) => 1,
+                            (false, false) => -1,
+                        };
+                        self.move_shelf_by(k, delta);
+                    }
+                    (true, None) => {}
+                    (false, _) => self.editor.step(if down { 1 } else { -1 }),
+                }
+            }
+            _ => return None,
+        }
+        Some(true)
     }
 
     pub fn library_filter_changed(&self) {
@@ -1539,8 +1727,8 @@ impl Ui {
         if let Some((shown, filter)) = p.filter {
             self.sidebar.set_filter(shown, filter);
         }
-        if let Some((view, shelves, only)) = p.home {
-            self.show_home(&view, &shelves, only);
+        if let Some(home) = p.home {
+            self.show_home(home);
         }
         if let Some((view, grid, only)) = p.library {
             self.show_library(&view, grid, only);
@@ -1705,7 +1893,21 @@ impl Ui {
         }
     }
 
-    fn show_home(&self, view: &HomeView, shelves: &[Shelf], only: Option<Service>) {
+    fn show_home(&self, home: HomePatch) {
+        let HomePatch {
+            view,
+            shelves,
+            only,
+            editor,
+            can_reset,
+        } = home;
+        if let Some(rows) = editor {
+            // Home's shelves wait under the editor, and are set anew once it closes.
+            self.editor.set(&rows, can_reset);
+            self.home_stack.set_visible_child_name("editor");
+            return;
+        }
+        let (view, shelves) = (&view, &shelves[..]);
         let ready =
             *view == HomeView::Page(PageView::Ready) && shelves.iter().any(|s| !s.items.is_empty());
         // New shelves for the same page, as a refresh brings, keep the place scrolled to.
@@ -1728,15 +1930,20 @@ impl Ui {
                 );
             }
             HomeView::AllHidden => {
-                page_state(
-                    &self.home_state,
+                let customize: Box<dyn Fn()> = Box::new(|| {
+                    with(|ui| ui.customize_home(true));
+                });
+                let show_all: Box<dyn Fn()> = Box::new(|| {
+                    with(|ui| ui.show_all_shelves());
+                });
+                self.home_state.set_actions(
                     Icon::Home,
-                    &PageView::Ready,
-                    "Home",
-                    only,
-                    || {
-                        with(|ui| ui.home_action(0));
-                    },
+                    "Every shelf is hidden",
+                    "",
+                    vec![
+                        ("Customize Home".into(), None, customize),
+                        ("Show All".into(), None, show_all),
+                    ],
                 );
             }
             HomeView::Page(page) => {
@@ -1974,7 +2181,7 @@ impl Ui {
 
     fn covers_loading(&self) -> bool {
         let view = self.view.get();
-        (view == AppView::Home && self.shelves.covers_loading())
+        (view == AppView::Home && (self.shelves.covers_loading() || self.editor.covers_loading()))
             || (view == AppView::Search && self.search_covers_loading())
             || (view == AppView::Library && self.library_grid.covers_loading())
             || (view == AppView::Collection
@@ -2075,6 +2282,14 @@ impl Ui {
                 return true;
             }
             return false;
+        }
+        if self.view.get() == AppView::Home
+            && !ctrl
+            && !in_text
+            && self.vm.borrow().ui().home_editing()
+            && let Some(handled) = self.editor_key(key, alt, shift, on_button)
+        {
+            return handled;
         }
         if alt && !ctrl && matches!(key, Key::Left | Key::KP_Left) && !in_text {
             self.go_back();
@@ -2264,6 +2479,15 @@ fn localized_cmp(a: &str, b: &str) -> Ordering {
     glib::CollationKey::from(a.to_lowercase()).cmp(&glib::CollationKey::from(b.to_lowercase()))
 }
 
+struct HomePatch {
+    view: HomeView,
+    shelves: Vec<Shelf>,
+    only: Option<Service>,
+    /// The editor's rows while it is open.
+    editor: Option<Vec<EditorRow>>,
+    can_reset: bool,
+}
+
 struct ResultsPatch {
     rows: Vec<RowText>,
     /// The rows that are the playing track.
@@ -2281,7 +2505,7 @@ struct Patch {
     search_status: Option<Option<(String, bool)>>,
     queue: Option<(Vec<RowText>, Option<usize>)>,
     queue_badge: Option<Option<String>>,
-    home: Option<(HomeView, Vec<Shelf>, Option<Service>)>,
+    home: Option<HomePatch>,
     library: Option<(LibraryView, LibraryPatch, Option<Service>)>,
     filter: Option<(bool, ServiceFilter)>,
     settings: Option<Vec<AccountRow>>,
@@ -2325,11 +2549,14 @@ impl Patch {
             queue: any(Dirty::QUEUE).then(|| (rows(&s.queue), s.current)),
             queue_badge: any(Dirty::QUEUE).then(|| s.queue_badge()),
             home: any(Dirty::HOME).then(|| {
-                (
-                    s.home_view(),
-                    s.shown_home().into_owned(),
-                    s.shown_service(),
-                )
+                let layout = s.home_layout();
+                HomePatch {
+                    view: s.home_view(),
+                    shelves: s.shown_home().into_owned(),
+                    only: s.shown_service(),
+                    editor: s.home_editing().then(|| s.home_editor()),
+                    can_reset: !layout.order.is_empty() || !layout.hidden.is_empty(),
+                }
             }),
             library: d
                 .intersects(Dirty::LIBRARY | Dirty::ACCOUNT | Dirty::LIBRARY_VIEW)
@@ -2397,6 +2624,270 @@ impl Patch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::View;
+
+    /// Runs the main loop until `done`, or `limit` passes; whether `done` came true.
+    fn pump_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let ctx = glib::MainContext::default();
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            while ctx.iteration(false) {}
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done()
+    }
+
+    fn pump(t: Duration) {
+        pump_until(t, || false);
+    }
+
+    fn moved<T: Clone>(v: &[T], from: usize, to: usize) -> Vec<T> {
+        let mut v = v.to_vec();
+        let r = v.remove(from);
+        v.insert(to.min(v.len()), r);
+        v
+    }
+
+    fn vm_rows(ui: &Ui) -> Vec<ShelfKey> {
+        ui.vm
+            .borrow()
+            .ui()
+            .home_editor()
+            .into_iter()
+            .map(|r| r.key)
+            .collect()
+    }
+
+    /// The whole editor in a real window: a drag through the gesture's handlers, the keys,
+    /// Esc in a drag, and Done back to a Home whose every shelf on screen has its cards.
+    /// Needs a display (xvfb-run in CI's container); without one it says so and passes.
+    #[test]
+    fn the_customize_editor_reorders_by_drag_and_keys_and_leaves_no_shelf_blank() {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            eprintln!("SKIPPED: no display for the GTK editor test; run under xvfb-run");
+            return;
+        }
+        gtk::init().expect("GTK starts on the display");
+        let app = gtk::Application::new(
+            Some("io.github.blutarche.Requiem.Test"),
+            gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gio::Cancellable>)
+            .expect("the app registers");
+        super::super::art::seed_demo(crate::demo::covers());
+        theme::install(Appearance::Dark);
+        let (vm, daemon) = crate::demo::start_in(View::HomeCustomize);
+        let ui = Ui::new(&app, vm, Backend::Demo(RefCell::new(daemon)));
+        install(ui.clone());
+        ui.render_now();
+        ui.show(AppView::Home);
+        ui.window.present();
+        assert!(
+            pump_until(Duration::from_secs(5), || ui.editor.root.is_mapped()
+                && ui.editor.keys().len() > 3
+                && ui.editor.root.width() > 0),
+            "the editor shows its rows"
+        );
+        pump(Duration::from_millis(300));
+        assert_eq!(
+            ui.home_stack.visible_child_name().as_deref(),
+            Some("editor")
+        );
+        let labels = ui.editor.labels();
+        let n = labels.len();
+        assert!(labels[0].starts_with("Pinned"), "{labels:?}");
+        assert!(labels[0].ends_with(&format!("1 of {n}")), "{labels:?}");
+        assert!(
+            labels.iter().any(|l| l.contains(", hidden, ")),
+            "{labels:?}"
+        );
+
+        // A drag of the first row two rows down, through the gesture's own handlers.
+        let start = ui.editor.keys();
+        assert_eq!(vm_rows(&ui), start);
+        assert!(ui.editor.press_and_drag(0, 10.0), "the row lifts past 4pt");
+        ui.editor.drag_to(2.0 * Editor::PITCH);
+        pump(Duration::from_millis(250));
+        ui.editor.release();
+        let dragged = moved(&start, 0, 2);
+        assert_eq!(ui.editor.keys(), dragged);
+        assert_eq!(vm_rows(&ui), dragged);
+        pump(Duration::from_millis(300));
+        let settled: Vec<f64> = (0..n).map(|i| i as f64 * Editor::PITCH).collect();
+        assert_eq!(
+            ui.editor.shown_ys(),
+            settled,
+            "the rows settle in their slots"
+        );
+
+        // Esc in a drag: nothing moves, and the editor stays open.
+        assert!(ui.editor.press_and_drag(1, -10.0));
+        ui.editor.drag_to(-Editor::PITCH);
+        assert!(ui.key(gdk::Key::Escape, gdk::ModifierType::empty()));
+        pump(Duration::from_millis(300));
+        assert_eq!(vm_rows(&ui), dragged);
+        assert!(ui.vm.borrow().ui().home_editing());
+        assert_eq!(ui.editor.shown_ys(), settled);
+
+        // The keys: ↓ rings the first row, Alt+↓ moves it, Alt+Shift+↑ takes it to the top,
+        // Space hides it and shows it again.
+        GtkWindowExt::set_focus(&ui.window, None::<&gtk::Widget>);
+        let none = gdk::ModifierType::empty();
+        assert!(ui.key(gdk::Key::Down, none));
+        assert_eq!(ui.editor.selected().as_ref(), Some(&dragged[0]));
+        assert!(ui.key(gdk::Key::Down, gdk::ModifierType::ALT_MASK));
+        let keyed = moved(&dragged, 0, 1);
+        assert_eq!(vm_rows(&ui), keyed);
+        assert_eq!(ui.editor.keys(), keyed);
+        assert_eq!(
+            ui.editor.selected().as_ref(),
+            Some(&keyed[1]),
+            "the ring moves with it"
+        );
+        let shift_alt = gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK;
+        assert!(ui.key(gdk::Key::Up, shift_alt));
+        assert_eq!(vm_rows(&ui), dragged);
+        assert!(ui.key(gdk::Key::space, none));
+        assert!(
+            ui.editor.labels()[0].contains(", hidden, "),
+            "{:?}",
+            ui.editor.labels()
+        );
+        assert!(ui.key(gdk::Key::space, none));
+        assert!(!ui.editor.labels()[0].contains(", hidden, "));
+
+        // Done; then Home scrolled to its end, the editor again, the last shelf to the top and
+        // one hidden: every shelf on screen after Done has its cards.
+        ui.editor.done().emit_clicked();
+        let shown_titles = |ui: &Ui| -> Vec<String> {
+            ui.vm
+                .borrow()
+                .ui()
+                .shown_home()
+                .iter()
+                .map(|s| s.title.clone())
+                .collect()
+        };
+        let filled = |ui: &Ui| ui.shelves.blank_on_screen().is_empty();
+        assert!(
+            pump_until(Duration::from_secs(3), || filled(&ui)),
+            "{:?}",
+            ui.shelves.blank_on_screen()
+        );
+        assert_eq!(
+            ui.home_stack.visible_child_name().as_deref(),
+            Some("shelves")
+        );
+        assert_eq!(ui.shelves.titles(), shown_titles(&ui));
+        let adj = ui.shelves.root.vadjustment();
+        adj.set_value(adj.upper() - adj.page_size());
+        pump(Duration::from_millis(300));
+        assert!(adj.value() > 0.0, "Home scrolls");
+        ui.customize_home(true);
+        pump(Duration::from_millis(100));
+        assert!(ui.key(gdk::Key::Up, none));
+        assert!(ui.key(gdk::Key::Up, shift_alt));
+        let shown_at = ui
+            .vm
+            .borrow()
+            .ui()
+            .home_editor()
+            .iter()
+            .skip(1)
+            .position(|r| !r.hidden)
+            .expect("a shown shelf past the first")
+            + 1;
+        for _ in 0..shown_at {
+            assert!(ui.key(gdk::Key::Down, none));
+        }
+        assert!(ui.key(gdk::Key::space, none));
+        assert!(ui.key(gdk::Key::Return, none));
+        assert!(!ui.vm.borrow().ui().home_editing());
+        assert!(
+            pump_until(Duration::from_secs(3), || filled(&ui)),
+            "{:?}",
+            ui.shelves.blank_on_screen()
+        );
+        pump(Duration::from_millis(200));
+        assert_eq!(ui.shelves.blank_on_screen(), Vec::<String>::new());
+        assert_eq!(ui.shelves.titles(), shown_titles(&ui));
+        let hidden = ui
+            .vm
+            .borrow()
+            .ui()
+            .home_editor()
+            .iter()
+            .filter(|r| r.hidden)
+            .count();
+        assert!(hidden >= 2, "a second shelf hidden");
+        assert_eq!(ui.shelves.titles().len(), n - hidden);
+        adj.set_value(0.0);
+        pump(Duration::from_millis(300));
+        assert_eq!(ui.shelves.blank_on_screen(), Vec::<String>::new());
+
+        // With Home itself on screen, scrolled to its end: the title menu's Move to Top and
+        // Hide, and Pin and Unpin, each leave every shelf in view with its cards once laid out.
+        let settled_home = |ui: &Ui, what: &str| {
+            pump(Duration::from_millis(300));
+            assert_eq!(ui.shelves.blank_on_screen(), Vec::<String>::new(), "{what}");
+            assert_eq!(ui.shelves.titles(), shown_titles(ui), "{what}");
+        };
+        let to_end = || adj.set_value(adj.upper() - adj.page_size());
+        to_end();
+        settled_home(&ui, "scrolled to the end");
+        let last = ui.vm.borrow().ui().shown_home_keys().pop().unwrap();
+        ui.move_shelf_by(last.clone(), isize::MIN);
+        assert_eq!(ui.vm.borrow().ui().shown_home_keys()[0], last);
+        settled_home(&ui, "the last shelf moved to the top");
+        to_end();
+        let second = ui.vm.borrow().ui().shown_home_keys()[1].clone();
+        ui.set_shelf_hidden(second.clone(), true);
+        assert!(!ui.vm.borrow().ui().shown_home_keys().contains(&second));
+        settled_home(&ui, "a shelf hidden");
+        let unpinned = crate::demo::search_artists()
+            .into_iter()
+            .next()
+            .expect("the demo's artists");
+        assert!(!ui.vm.borrow().ui().is_pinned(&unpinned.id));
+        to_end();
+        let (label, _, pin) = ui.pin_item(&unpinned);
+        assert_eq!(label, "Pin to Home");
+        pin();
+        assert!(ui.vm.borrow().ui().is_pinned(&unpinned.id));
+        settled_home(&ui, "a collection pinned");
+        to_end();
+        let (label, _, unpin) = ui.pin_item(&unpinned);
+        assert_eq!(label, "Unpin from Home");
+        unpin();
+        assert!(!ui.vm.borrow().ui().is_pinned(&unpinned.id));
+        settled_home(&ui, "a collection unpinned");
+
+        // Every shelf hidden: the page says so, and Show All brings them all back filled.
+        let keys: Vec<ShelfKey> = ui.vm.borrow().ui().shown_home_keys();
+        for k in keys {
+            ui.set_shelf_hidden(k, true);
+        }
+        pump(Duration::from_millis(100));
+        assert_eq!(ui.home_stack.visible_child_name().as_deref(), Some("state"));
+        ui.show_all_shelves();
+        assert_eq!(
+            ui.home_stack.visible_child_name().as_deref(),
+            Some("shelves")
+        );
+        settled_home(&ui, "every shelf shown again");
+        assert_eq!(
+            ui.shelves.titles().len(),
+            ui.vm.borrow().ui().home_editor().len()
+        );
+
+        eprintln!(
+            "GTK editor test ran: {n} rows, order {:?}",
+            ui.shelves.titles()
+        );
+    }
 
     #[test]
     fn toast_countdown_holds_and_resumes_with_the_time_left() {

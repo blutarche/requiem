@@ -1,6 +1,7 @@
 //! The Linux window, on GTK 4.
 
 mod art;
+mod editor;
 mod grid;
 mod icons;
 mod pages;
@@ -89,6 +90,7 @@ fn start(app: &gtk::Application, args: &Args) {
         let mut vm = Vm::new();
         vm.intent(Intent::SetFilter(prefs::service_filter()));
         vm.intent(Intent::SetLibrarySort(prefs::library_sort()));
+        vm.intent(Intent::SetHomeLayout(prefs::home_layout()));
         (vm, Backend::Live(Live::start(HOOKS)))
     };
     let ui = Ui::new(app, vm, backend);

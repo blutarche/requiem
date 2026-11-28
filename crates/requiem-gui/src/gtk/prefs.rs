@@ -3,11 +3,12 @@
 
 use std::path::PathBuf;
 
-use crate::vm::{Appearance, LibrarySort, ServiceFilter};
+use crate::vm::{Appearance, HomeLayout, LibrarySort, ServiceFilter};
 
 const SERVICE_FILTER: &str = "serviceFilter";
 const LIBRARY_SORT: &str = "librarySort";
 const APPEARANCE: &str = "appearance";
+const HOME_LAYOUT: &str = "homeLayout";
 
 fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -88,6 +89,15 @@ pub fn save_appearance(appearance: Appearance) {
     set(APPEARANCE, appearance.key());
 }
 
+/// The saved Home layout; none, as the feed has it, when none is saved or it cannot be read.
+pub fn home_layout() -> HomeLayout {
+    get(HOME_LAYOUT).map_or_else(HomeLayout::default, |v| HomeLayout::decode(&v))
+}
+
+pub fn save_home_layout(layout: &HomeLayout) {
+    set(HOME_LAYOUT, &layout.encode());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +123,27 @@ mod tests {
             assert_eq!(value.map(|v| Appearance::from_key(v)), Some(a));
         }
         assert_eq!(Appearance::from_key("sepia"), Appearance::System);
+    }
+
+    #[test]
+    fn a_home_layout_reads_back_whole_beside_the_other_keys() {
+        use crate::vm::ShelfKey;
+        let mut layout = HomeLayout::default();
+        // An equals sign in a title, which the line's own `=` must not split.
+        let odd = ShelfKey::Feed {
+            title: "1 = 2, and more".into(),
+            nth: 1,
+        };
+        layout.order = vec![odd.clone(), ShelfKey::Pinned];
+        layout.hidden.insert(odd);
+        let pairs = vec![
+            (LIBRARY_SORT.to_owned(), "title".to_owned()),
+            (HOME_LAYOUT.to_owned(), layout.encode()),
+        ];
+        let text = render(&pairs);
+        assert_eq!(text.lines().count(), 2);
+        let read = parse(&text);
+        let value = read.iter().find(|(k, _)| k == HOME_LAYOUT).map(|(_, v)| v);
+        assert_eq!(value.map(|v| HomeLayout::decode(v)), Some(layout));
     }
 }

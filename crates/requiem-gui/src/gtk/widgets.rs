@@ -55,12 +55,42 @@ pub type MenuItem = (String, bool, Box<dyn Fn()>);
 
 /// Pops a menu of `items` up at (`x`, `y`) in `widget`; it goes away once one is chosen.
 pub fn popup_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, items: Vec<MenuItem>) {
+    popup_sections(widget, x, y, vec![items]);
+}
+
+/// `popup_menu` with a line between each group of items and the next.
+pub fn popup_sections(
+    widget: &impl IsA<gtk::Widget>,
+    x: f64,
+    y: f64,
+    sections: Vec<Vec<MenuItem>>,
+) {
     let popover = gtk::Popover::new();
     popover.add_css_class("menu");
     popover.set_has_arrow(false);
     popover.set_position(gtk::PositionType::Bottom);
     popover.set_halign(gtk::Align::Start);
     let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for (n, items) in sections.into_iter().filter(|s| !s.is_empty()).enumerate() {
+        if n > 0 {
+            let line = gtk::Separator::new(gtk::Orientation::Horizontal);
+            line.add_css_class("menu-line");
+            list.append(&line);
+        }
+        add_items(&list, &popover, items);
+    }
+    popover.set_child(Some(&list));
+    popover.set_parent(widget);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    popover.connect_closed(|p| {
+        let p = p.clone();
+        // Unparented once closed, after GTK is done with it.
+        glib::idle_add_local_once(move || p.unparent());
+    });
+    popover.popup();
+}
+
+fn add_items(list: &gtk::Box, popover: &gtk::Popover, items: Vec<MenuItem>) {
     for (label, enabled, run) in items {
         let b = gtk::Button::with_label(&label);
         b.add_css_class("flat");
@@ -78,15 +108,6 @@ pub fn popup_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, items: Vec<Men
         });
         list.append(&b);
     }
-    popover.set_child(Some(&list));
-    popover.set_parent(widget);
-    popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-    popover.connect_closed(|p| {
-        let p = p.clone();
-        // Unparented once closed, after GTK is done with it.
-        glib::idle_add_local_once(move || p.unparent());
-    });
-    popover.popup();
 }
 
 /// An empty state's button: its title and what it runs.
