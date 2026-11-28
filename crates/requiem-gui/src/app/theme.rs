@@ -327,6 +327,23 @@ pub enum Icon {
     ExternalLink,
     BookOpen,
     ClipboardPaste,
+    Eye,
+    EyeOff,
+    GripVertical,
+    Pin,
+    SlidersHorizontal,
+}
+
+/// Lucide 0.469 icons (ISC, as `assets/icons/LICENSE`) kept here rather than in `assets/`.
+macro_rules! lucide {
+    ($($body:literal)*) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
+            $($body,)*
+            "</svg>"
+        )
+        .as_bytes()
+    };
 }
 
 impl Icon {
@@ -354,6 +371,27 @@ impl Icon {
             Icon::ExternalLink => include_bytes!("../../assets/icons/external-link.svg"),
             Icon::BookOpen => include_bytes!("../../assets/icons/book-open.svg"),
             Icon::ClipboardPaste => include_bytes!("../../assets/icons/clipboard-paste.svg"),
+            Icon::Eye => lucide!(
+                r#"<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/>"#
+                r#"<circle cx="12" cy="12" r="3"/>"#
+            ),
+            Icon::EyeOff => lucide!(
+                r#"<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/>"#
+                r#"<path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/>"#
+                r#"<path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/>"#
+                r#"<path d="m2 2 20 20"/>"#
+            ),
+            Icon::GripVertical => lucide!(
+                r#"<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/>"#
+                r#"<circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>"#
+            ),
+            Icon::Pin => lucide!(
+                r#"<path d="M12 17v5"/>"#
+                r#"<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>"#
+            ),
+            Icon::SlidersHorizontal => lucide!(
+                r#"<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>"#
+            ),
         }
     }
 
@@ -469,6 +507,11 @@ mod tests {
             Icon::ExternalLink,
             Icon::BookOpen,
             Icon::ClipboardPaste,
+            Icon::Eye,
+            Icon::EyeOff,
+            Icon::GripVertical,
+            Icon::Pin,
+            Icon::SlidersHorizontal,
         ] {
             assert!(icon.image(16.0).is_some(), "{icon:?}");
         }

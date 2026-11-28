@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, Sel};
-use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{ClassType, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSBorderType, NSControl, NSCursor, NSEvent, NSEventMask,
     NSEventPhase, NSEventType, NSFocusRingType, NSLineBreakMode, NSMenu, NSMenuItem, NSResponder,
@@ -43,6 +43,8 @@ const COVER_RADIUS: CGFloat = 8.0;
 const SHELF_TITLE_H: CGFloat = 24.0;
 const SHELF_TITLE_GAP: CGFloat = 10.0;
 const SHELF_GAP: CGFloat = 28.0;
+/// Between the last shelf and the footer, and under the footer.
+const FOOTER_GAP: CGFloat = 32.0;
 const GRID_COL_W: CGFloat = 300.0;
 const GRID_ROWS: usize = 4;
 const GRID_ROW_H: CGFloat = 56.0;
@@ -92,6 +94,133 @@ define_class!(
         }
     }
 );
+
+/// What a Home shelf title's menu item does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleAction {
+    Up,
+    Down,
+    Top,
+    Bottom,
+    Hide,
+    Customize,
+}
+
+impl TitleAction {
+    const ALL: [TitleAction; 6] = [
+        TitleAction::Up,
+        TitleAction::Down,
+        TitleAction::Top,
+        TitleAction::Bottom,
+        TitleAction::Hide,
+        TitleAction::Customize,
+    ];
+}
+
+/// A Home shelf title's menu, for a shelf that can move `up` and `down` among those shown:
+/// each item's title, action and whether it is enabled; `None` is a separator.
+fn title_menu_items(title: &str, up: bool, down: bool) -> Vec<Option<(String, TitleAction, bool)>> {
+    vec![
+        Some(("Move Up".into(), TitleAction::Up, up)),
+        Some(("Move Down".into(), TitleAction::Down, down)),
+        Some(("Move to Top".into(), TitleAction::Top, up)),
+        Some(("Move to Bottom".into(), TitleAction::Bottom, down)),
+        None,
+        Some((
+            format!("Hide \u{201C}{title}\u{201D}"),
+            TitleAction::Hide,
+            true,
+        )),
+        None,
+        Some((
+            "Customize Home\u{2026}".into(),
+            TitleAction::Customize,
+            true,
+        )),
+    ]
+}
+
+define_class!(
+    /// A Home shelf's title, whose right-click menu moves or hides the shelf. Its tag is the
+    /// shelf's index in Home's list.
+    // SAFETY: NSTextField has no subclassing requirements for `menuForEvent:`; no ivars; no
+    // Drop impl.
+    #[unsafe(super(NSTextField, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    pub struct ShelfTitle;
+
+    impl ShelfTitle {
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
+            self.menu()
+        }
+
+        #[unsafe(method(shelfTitleAction:))]
+        fn shelf_title_action(&self, sender: Option<&NSMenuItem>) {
+            self.act(sender);
+        }
+    }
+);
+
+impl ShelfTitle {
+    fn menu(&self) -> Option<Retained<NSMenu>> {
+        let shelf = usize::try_from(self.tag()).ok()?;
+        let (up, down) = ui::with(|ui| ui.home_shelf_moves(shelf)).flatten()?;
+        let mtm = self.mtm();
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::new());
+        menu.setAutoenablesItems(false);
+        let title = self.stringValue().to_string();
+        for entry in title_menu_items(&title, up, down) {
+            let Some((label, action, enabled)) = entry else {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                continue;
+            };
+            // SAFETY: the title implements the action and outlives its menu's use: the
+            // menu is shown, and dropped, within the right-click that asked for it.
+            let item = unsafe {
+                let i = NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(&label),
+                    Some(sel!(shelfTitleAction:)),
+                    &NSString::new(),
+                );
+                i.setTarget(Some(self));
+                i
+            };
+            let at = TitleAction::ALL
+                .iter()
+                .position(|a| *a == action)
+                .unwrap_or(0);
+            item.setTag(at as isize);
+            item.setEnabled(enabled);
+            menu.addItem(&item);
+        }
+        Some(menu)
+    }
+
+    fn act(&self, sender: Option<&NSMenuItem>) {
+        let (Ok(shelf), Some(item)) = (usize::try_from(self.tag()), sender) else {
+            return;
+        };
+        if let Some(&action) = usize::try_from(item.tag())
+            .ok()
+            .and_then(|i| TitleAction::ALL.get(i))
+        {
+            ui::with(|ui| ui.home_shelf_action(shelf, action));
+        }
+    }
+
+    fn label(text: &str, font: &objc2_app_kit::NSFont) -> Retained<Self> {
+        // SAFETY: `labelWithString:` makes an instance of the class it is sent to.
+        let l: Retained<Self> =
+            unsafe { msg_send![Self::class(), labelWithString: &*NSString::from_str(text)] };
+        l.setFont(Some(font));
+        l.setTextColor(Some(&theme::ink()));
+        l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        l.setMaximumNumberOfLines(1);
+        l
+    }
+}
 
 pub struct WatcherIvars {
     surface: Surface,
@@ -486,10 +615,22 @@ define_class!(
             true
         }
 
-        /// Tracks offer Play and Add to Queue.
+        /// Tracks offer Play and Add to Queue; playlists, albums and artists Open and a pin.
         #[unsafe(method_id(menuForEvent:))]
         fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
-            self.ivars().track.then(|| self.track_menu())
+            self.menu()
+        }
+
+        #[unsafe(method(cardOpen:))]
+        fn card_open(&self, _sender: Option<&AnyObject>) {
+            self.activate();
+        }
+
+        #[unsafe(method(cardPin:))]
+        fn card_pin(&self, _sender: Option<&AnyObject>) {
+            if let Some(Item::Collection(c)) = self.item() {
+                ui::with(|ui| ui.toggle_pin(c));
+            }
         }
 
         #[unsafe(method(cardPlay:))]
@@ -503,14 +644,79 @@ define_class!(
             ui::with(|ui| ui.card_add(iv.surface, iv.shelf.get(), iv.index));
         }
 
+        /// Play and Add to Queue need the player; opening and pinning do not.
         #[unsafe(method(validateMenuItem:))]
-        fn validate_menu_item(&self, _item: &NSMenuItem) -> bool {
-            ui::with(|ui| ui.playback().1.player).unwrap_or(false)
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let action = item.action();
+            action == Some(sel!(cardOpen:))
+                || action == Some(sel!(cardPin:))
+                || ui::with(|ui| ui.playback().1.player).unwrap_or(false)
         }
     }
 );
 
+/// A playlist's, album's or artist's right-click menu: Open, then Pin to Home or, for one
+/// pinned already, Unpin from Home. Both actions are `target`'s.
+pub(super) fn collection_menu(
+    mtm: MainThreadMarker,
+    target: &AnyObject,
+    open: Sel,
+    pin: Sel,
+    pinned: bool,
+) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::new());
+    let pin_title = if pinned {
+        "Unpin from Home"
+    } else {
+        "Pin to Home"
+    };
+    for entry in [Some(("Open", open)), None, Some((pin_title, pin))] {
+        let Some((title, action)) = entry else {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        };
+        // SAFETY: the target implements both actions and outlives its menu's use: the menu
+        // is shown, and dropped, within the right-click that asked for it.
+        let item = unsafe {
+            let i = NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::new(),
+            );
+            i.setTarget(Some(target));
+            i
+        };
+        menu.addItem(&item);
+    }
+    menu
+}
+
 impl ShelfCard {
+    fn menu(&self) -> Option<Retained<NSMenu>> {
+        if self.ivars().track {
+            return Some(self.track_menu());
+        }
+        let pinned = ui::with(|ui| match self.item() {
+            Some(Item::Collection(c)) => Some(ui.is_pinned(&c.id)),
+            _ => None,
+        })
+        .flatten()?;
+        Some(collection_menu(
+            self.mtm(),
+            self.as_ref(),
+            sel!(cardOpen:),
+            sel!(cardPin:),
+            pinned,
+        ))
+    }
+
+    /// The card's item, as its page lists it now.
+    fn item(&self) -> Option<Item> {
+        let iv = self.ivars();
+        ui::with(|ui| ui.shelves_of(iv.surface).item(iv.shelf.get(), iv.index)).flatten()
+    }
+
     fn track_menu(&self) -> Retained<NSMenu> {
         let mtm = self.mtm();
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::new());
@@ -900,6 +1106,7 @@ struct ShelfRow {
     shelf: usize,
     /// The shelf's title, which a refreshed page finds it again by.
     name: String,
+    /// A `ShelfTitle` on Home, tagged with `shelf`.
     title: Retained<NSTextField>,
     scroll: Retained<RowScroll>,
     doc: Retained<FlippedView>,
@@ -1122,6 +1329,8 @@ pub struct Shelves {
     doc: Retained<NSView>,
     rows: RefCell<Vec<ShelfRow>>,
     lead: RefCell<Option<Lead>>,
+    /// What sits under the last shelf, while there is one.
+    footer: RefCell<Option<Lead>>,
     /// The card selected with the keyboard: its row's place in `rows`, and its item's index.
     selected: Cell<Option<(usize, usize)>>,
     watcher: Retained<ScrollWatcher>,
@@ -1168,6 +1377,7 @@ impl Shelves {
             doc,
             rows: RefCell::new(Vec::new()),
             lead: RefCell::new(None),
+            footer: RefCell::new(None),
             selected: Cell::new(None),
             watcher,
         }
@@ -1189,6 +1399,17 @@ impl Shelves {
         if let Some(old) = old
             && Some(Retained::as_ptr(&old.view)) != kept
         {
+            old.view.removeFromSuperview();
+        }
+    }
+
+    /// Puts `view`, `height` high and as wide as the page, `FOOTER_GAP` below the last shelf,
+    /// while there are shelves; it lays out at the next `set_shelves`.
+    pub fn set_footer(&self, view: Option<(Retained<NSView>, CGFloat)>) {
+        let old = self
+            .footer
+            .replace(view.map(|(view, height)| Lead { view, height }));
+        if let Some(old) = old {
             old.view.removeFromSuperview();
         }
     }
@@ -1269,10 +1490,26 @@ impl Shelves {
             };
             row.back.setTag(rows.len() as isize);
             row.forward.setTag(rows.len() as isize);
+            row.title.setTag(si as isize);
             y = row.bottom + SHELF_GAP;
             rows.push(row);
         }
-        let height = (y - SHELF_GAP + TOP_PAD).max(0.0);
+        let mut height = (y - SHELF_GAP + TOP_PAD).max(0.0);
+        if let Some(footer) = &*self.footer.borrow() {
+            if rows.is_empty() {
+                footer.view.removeFromSuperview();
+            } else {
+                let top = y - SHELF_GAP + FOOTER_GAP;
+                footer.view.setFrame(rect(0.0, top, width, footer.height));
+                footer.view.setAutoresizingMask(FLEX_W);
+                let doc: &NSView = &self.doc;
+                // SAFETY: a superview holds its subviews, so it is alive while the footer is in it.
+                if unsafe { footer.view.superview() }.as_deref() != Some(doc) {
+                    self.doc.addSubview(&footer.view);
+                }
+                height = top + footer.height + FOOTER_GAP;
+            }
+        }
         if self.doc.frame().size != NSSize::new(width, height) {
             self.doc.setFrameSize(NSSize::new(width, height));
         }
@@ -1322,7 +1559,12 @@ impl Shelves {
     ) -> ShelfRow {
         let grid = is_grid(shelf);
         let title_font = theme::font(17.0, Weight::SemiBold);
-        let title = widgets::label(self.mtm, &shelf.title, &title_font, &theme::ink());
+        let title = if self.surface == Surface::Home {
+            Retained::into_super(ShelfTitle::label(&shelf.title, &title_font))
+        } else {
+            widgets::label(self.mtm, &shelf.title, &title_font, &theme::ink())
+        };
+        title.setTag(si as isize);
         let buttons_w = 2.0 * PAGE_BUTTON + PAGE_GAP;
         title.setFrame(rect(
             PAD,
@@ -1630,6 +1872,30 @@ mod tests {
         let (route, next) = scroll_axis(phase, momentum, dx, dy, *locked);
         *locked = next;
         route
+    }
+
+    #[test]
+    fn a_shelf_title_menu_moves_only_where_the_shelf_can_go() {
+        let items = title_menu_items("Mixes", false, true);
+        let shown: Vec<Option<(&str, bool)>> = items
+            .iter()
+            .map(|e| e.as_ref().map(|(t, _, on)| (t.as_str(), *on)))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                Some(("Move Up", false)),
+                Some(("Move Down", true)),
+                Some(("Move to Top", false)),
+                Some(("Move to Bottom", true)),
+                None,
+                Some(("Hide \u{201C}Mixes\u{201D}", true)),
+                None,
+                Some(("Customize Home\u{2026}", true)),
+            ]
+        );
+        let actions: Vec<TitleAction> = items.into_iter().flatten().map(|e| e.1).collect();
+        assert_eq!(actions, TitleAction::ALL);
     }
 
     #[test]

@@ -35,6 +35,7 @@ use super::badge;
 use super::bar::PlayerBar;
 use super::chips::{CHIP_H, ChipRow};
 use super::cover_grid::CoverGrid;
+use super::home_editor::HomeEditor;
 use super::library_bar::LibraryBar;
 use super::now_playing::NowPlayingPage;
 use super::palette::Palette;
@@ -42,7 +43,7 @@ use super::prefs;
 use super::search_lead::SearchLead;
 use super::service_switch::ServiceSwitch;
 use super::settings::SettingsPage;
-use super::shelves::{FlippedView, Shelves, Surface};
+use super::shelves::{FlippedView, Shelves, Surface, TitleAction};
 use super::table::{self, Kind, Table};
 use super::theme::{self, Icon, Weight};
 use super::widgets::{
@@ -56,9 +57,9 @@ pub use crate::view::{AppView, SnapshotState};
 use crate::view::{back_to, collection_shelves, queue_count_text};
 use crate::vm::{
     self, AccountRow, AccountRowState, Appearance, Banner, CollectionPage, Controls, Dirty,
-    HomeView, Intent, LibraryChip, LibrarySort, LibraryView, List, PageView, PaletteAction, Place,
-    QueueEdit, SearchBody, SearchChip, SearchView, Selection, Service, ServiceFilter, Toast,
-    UiState, Vm,
+    EditorRow, HomeView, Intent, LibraryChip, LibrarySort, LibraryView, List, PageView,
+    PaletteAction, Place, QueueEdit, SearchBody, SearchChip, SearchView, Selection, Service,
+    ServiceFilter, Toast, UiState, Vm,
 };
 
 /// `text`, numbered steps a line each, with a line that wraps indented under the text after
@@ -127,6 +128,8 @@ const BACK_H: CGFloat = 28.0;
 /// The room under an artist's songs for their Show all button.
 const SONGS_MORE_H: CGFloat = BACK_H + 12.0;
 const BUTTON_H: CGFloat = 36.0;
+/// Home's Customize Home button, under the last shelf.
+const HOME_FOOTER_H: CGFloat = 32.0;
 const SIGN_IN_W: CGFloat = 560.0;
 const SIGN_IN_H: CGFloat = 280.0;
 const HOW_TO_COPY: &str = "https://github.com/blutarche/requiem#sign-in-with-your-browser-session";
@@ -292,6 +295,10 @@ pub struct Ui {
     /// The service Home's shelves on screen are shown for, while they show.
     home_shown: Cell<Option<Option<Service>>>,
     home_state: EmptyState,
+    /// Replaces Home's shelves while the user customizes Home.
+    home_editor: HomeEditor,
+    /// Whether the editor shows, which decides who has the keyboard when it opens or closes.
+    home_editing: Cell<bool>,
     library_page: Retained<NSView>,
     library_head: Retained<NSView>,
     pub library_bar: LibraryBar,
@@ -567,7 +574,27 @@ impl Ui {
             target,
             sel!(homeAction:),
         );
+        let footer = widgets::view(
+            mtm,
+            rect(0.0, 0.0, mw, HOME_FOOTER_H),
+            widgets::Mask::empty(),
+        );
+        let customize = HoverButton::plain(mtm, rect(0.0, 0.0, 0.0, HOME_FOOTER_H));
+        let customize_w = customize.set_label_image(
+            "Customize Home",
+            Icon::SlidersHorizontal.image(LABEL_ICON).as_deref(),
+        );
+        // The label lines up with the shelves' titles; the hover fill reaches past it.
+        customize.setFrame(rect(PAD - 12.0, 0.0, customize_w, HOME_FOOTER_H));
+        customize.set_action(target, sel!(customizeHome:));
+        footer.addSubview(&customize);
+        shelves.set_footer(Some((footer, HOME_FOOTER_H)));
+        let home_editor = HomeEditor::new(mtm, shelves.view.frame(), |intent| {
+            with(|ui| ui.change_home([intent]));
+        });
+        home_editor.view.setHidden(true);
         home_page.addSubview(&shelves.view);
+        home_page.addSubview(&home_editor.view);
         home_page.addSubview(&home_state.view);
         main.addSubview(&home_page);
 
@@ -703,6 +730,8 @@ impl Ui {
             shelves,
             home_shown: Cell::new(None),
             home_state,
+            home_editor,
+            home_editing: Cell::new(false),
             library_page,
             library_head,
             library_bar,
@@ -1048,6 +1077,11 @@ impl Ui {
                     .makeFirstResponder(Some(self.library_grid.responder()));
                 return;
             }
+            AppView::Home if self.home_editing.get() => {
+                self.window
+                    .makeFirstResponder(Some(self.home_editor.responder()));
+                return;
+            }
             AppView::Home | AppView::NowPlaying | AppView::Settings => {
                 // Keeps Space and the arrow keys from landing in a hidden text field.
                 self.window.makeFirstResponder(None);
@@ -1388,11 +1422,146 @@ impl Ui {
             PaletteAction::VolumeUp => self.intent(Intent::VolumeBy(vm::VOLUME_STEP)),
             PaletteAction::VolumeDown => self.intent(Intent::VolumeBy(-vm::VOLUME_STEP)),
             PaletteAction::ClearQueue => self.edit_queue(QueueEdit::Clear),
-            PaletteAction::CustomizeHome => {
-                self.show(AppView::Home);
-                self.intent(Intent::CustomizeHome(true));
-            }
+            PaletteAction::CustomizeHome => self.customize_home(),
         }
+    }
+
+    /// Shows Home with its Customize editor open.
+    pub fn customize_home(&self) {
+        self.show(AppView::Home);
+        self.change_home([Intent::CustomizeHome(true)]);
+    }
+
+    /// Runs `intents`, which arrange Home, then keeps the layout they leave for the next
+    /// launch. Demo runs leave the saved layout alone.
+    pub fn change_home(&self, intents: impl IntoIterator<Item = Intent>) {
+        for intent in intents {
+            self.run(intent);
+        }
+        if !matches!(self.backend, Backend::Demo(_)) {
+            prefs::save_home_layout(self.vm.borrow().ui().home_layout());
+        }
+    }
+
+    pub fn is_pinned(&self, id: &CollectionId) -> bool {
+        self.vm.borrow().ui().is_pinned(id)
+    }
+
+    /// Pins `collection` to Home, or unpins it if it is pinned.
+    pub fn toggle_pin(&self, collection: Collection) {
+        let pinned = self.is_pinned(&collection.id);
+        let intent = if pinned {
+            Intent::UnpinFromHome(collection.id)
+        } else {
+            Intent::PinToHome(collection)
+        };
+        self.change_home([intent]);
+        widgets::announce(
+            self.mtm,
+            if pinned {
+                "Unpinned from Home"
+            } else {
+                "Pinned to Home"
+            },
+        );
+    }
+
+    /// The shelves Home shows, as keys, and the editor's order of every shelf.
+    fn home_orders(&self) -> (Vec<vm::ShelfKey>, Vec<vm::ShelfKey>) {
+        let vm = self.vm.borrow();
+        let ui = vm.ui();
+        let shown: Vec<vm::ShelfKey> = ui
+            .shown_home_keys()
+            .into_iter()
+            .zip(ui.shown_home().iter())
+            .filter(|(_, s)| !s.items.is_empty())
+            .map(|(k, _)| k)
+            .collect();
+        let all = ui.home_editor().into_iter().map(|r| r.key).collect();
+        (shown, all)
+    }
+
+    /// Whether Home's shelf `shelf`, as `List::Shelf` counts, can move up and down among the
+    /// shelves shown; `None` while the editor is open or for no such shelf.
+    pub fn home_shelf_moves(&self, shelf: usize) -> Option<(bool, bool)> {
+        if self.vm.borrow().ui().home_editing() {
+            return None;
+        }
+        let key = self
+            .vm
+            .borrow()
+            .ui()
+            .shown_home_keys()
+            .get(shelf)
+            .cloned()?;
+        let (shown, _) = self.home_orders();
+        let at = shown.iter().position(|k| *k == key)?;
+        Some((at > 0, at + 1 < shown.len()))
+    }
+
+    /// A Home shelf title's menu item, for shelf `shelf` as `List::Shelf` counts. Up and Down
+    /// pass the shelves Home does not show, so the move is one that shows.
+    pub fn home_shelf_action(&self, shelf: usize, action: TitleAction) {
+        let Some(key) = self.vm.borrow().ui().shown_home_keys().get(shelf).cloned() else {
+            return;
+        };
+        let (shown, all) = self.home_orders();
+        let step = |by: isize| -> Option<isize> {
+            let at = shown.iter().position(|k| *k == key)? as isize;
+            let next = shown.get(usize::try_from(at + by).ok()?)?;
+            let from = all.iter().position(|k| *k == key)? as isize;
+            Some(all.iter().position(|k| k == next)? as isize - from)
+        };
+        let delta = match action {
+            TitleAction::Up => step(-1),
+            TitleAction::Down => step(1),
+            TitleAction::Top => Some(isize::MIN),
+            TitleAction::Bottom => Some(isize::MAX),
+            TitleAction::Hide => {
+                self.change_home([Intent::SetShelfHidden { key, hidden: true }]);
+                return;
+            }
+            TitleAction::Customize => {
+                self.customize_home();
+                return;
+            }
+        };
+        if let Some(delta) = delta {
+            self.change_home([Intent::MoveShelfBy { key, delta }]);
+        }
+    }
+
+    /// Shows every shelf the user hid.
+    fn show_all_shelves(&self) {
+        let hidden: Vec<Intent> = self
+            .vm
+            .borrow()
+            .ui()
+            .home_editor()
+            .into_iter()
+            .filter(|r| r.hidden)
+            .map(|r| Intent::SetShelfHidden {
+                key: r.key,
+                hidden: false,
+            })
+            .collect();
+        self.change_home(hidden);
+    }
+
+    /// The Customize Home editor shows and has the keyboard.
+    pub fn home_editor_focused(&self) -> bool {
+        self.view.get() == AppView::Home
+            && self.home_editing.get()
+            && self.window.firstResponder().is_some_and(|r| {
+                let list: &NSResponder = self.home_editor.responder();
+                std::ptr::eq(&*r, list)
+            })
+    }
+
+    /// Hands a key to the Customize Home editor; says whether it took it.
+    pub fn home_editor_key(&self, event: &NSEvent) -> bool {
+        widgets::note_key_intent();
+        self.home_editor.key(event.keyCode(), event.modifierFlags())
     }
 
     pub fn intent(&self, intent: Intent) {
@@ -1610,7 +1779,8 @@ impl Ui {
         }
     }
 
-    /// The Home empty state's button `index`: Sign in to that provider, or Try again.
+    /// The Home empty state's button `index`: Sign in to that provider, Customize Home or Show
+    /// All when every shelf is hidden, or Try again.
     pub fn home_action(&self, index: usize) {
         let view = self.vm.borrow().ui().home_view();
         match view {
@@ -1619,7 +1789,9 @@ impl Ui {
                     self.sign_in(provider);
                 }
             }
-            HomeView::Page(_) | HomeView::AllHidden => self.intent(Intent::Refresh),
+            HomeView::AllHidden if index == 0 => self.customize_home(),
+            HomeView::AllHidden => self.show_all_shelves(),
+            HomeView::Page(_) => self.intent(Intent::Refresh),
         }
     }
 
@@ -2181,8 +2353,8 @@ impl Ui {
         if let Some((shown, filter)) = p.filter {
             self.service_switch.set(shown, filter);
         }
-        if let Some((view, shelves, only)) = p.home {
-            self.show_home(&view, &shelves, only);
+        if let Some((view, shelves, only, editor)) = p.home {
+            self.show_home(&view, &shelves, only, editor);
         }
         if let Some((view, grid, only)) = p.library {
             self.show_library(&view, grid, only);
@@ -2352,16 +2524,34 @@ impl Ui {
         }
     }
 
-    fn show_home(&self, view: &HomeView, shelves: &[Shelf], only: Option<Service>) {
+    /// `editor` is the Customize editor's rows and whether Reset can act, while it is open.
+    fn show_home(
+        &self,
+        view: &HomeView,
+        shelves: &[Shelf],
+        only: Option<Service>,
+        editor: Option<(Vec<EditorRow>, bool)>,
+    ) {
         let ready =
             *view == HomeView::Page(PageView::Ready) && shelves.iter().any(|s| !s.items.is_empty());
-        // New shelves for the same page, as a refresh brings, keep the place the user scrolled to.
+        // New shelves for the same page, as a refresh or a new arrangement brings, keep their
+        // views and the place the user scrolled to.
         let same = ready && self.home_shown.get() == Some(only);
         self.home_shown.set(ready.then_some(only));
+        // Kept up to date under the editor too, so Done shows them filled at once.
         self.shelves
             .set_shelves(if ready { shelves } else { &[] }, same);
-        self.shelves.view.setHidden(!ready);
-        self.home_state.view.setHidden(ready);
+        let editing = editor.is_some();
+        if let Some((rows, can_reset)) = &editor {
+            self.home_editor.set(rows, *can_reset);
+        }
+        self.home_editor.view.setHidden(!editing);
+        self.shelves.view.setHidden(!ready || editing);
+        self.home_state.view.setHidden(ready || editing);
+        if self.home_editing.replace(editing) != editing && self.view.get() == AppView::Home {
+            let to: Option<&NSResponder> = editing.then(|| self.home_editor.responder() as _);
+            self.window.makeFirstResponder(to);
+        }
         match view {
             _ if ready => {}
             HomeView::SignedOut(providers) => {
@@ -2374,7 +2564,12 @@ impl Ui {
                 );
             }
             HomeView::AllHidden => {
-                Self::page_state(&self.home_state, Icon::Home, &PageView::Ready, "Home", only);
+                self.home_state.set_actions(
+                    Icon::Home,
+                    "Every shelf is hidden",
+                    "",
+                    &[("Customize Home", None), ("Show All", None)],
+                );
             }
             HomeView::Page(page) => {
                 Self::page_state(&self.home_state, Icon::Home, page, "Home", only);
@@ -2692,6 +2887,7 @@ impl Ui {
             PageView::Failed(e) => SnapshotState::Failed(e),
             PageView::Ready => SnapshotState::Loaded {
                 covers: self.shelves.covers_loading()
+                    || (self.home_editing.get() && self.home_editor.covers_loading())
                     || (self.view.get() == AppView::Search && self.search_covers_loading())
                     || (self.view.get() == AppView::Library && self.library_grid.covers_loading())
                     || (self.view.get() == AppView::Collection
@@ -2806,6 +3002,7 @@ impl Ui {
             self.palette.layout();
         }
         self.shelves.relayout();
+        self.home_editor.relayout();
         self.search_shelves.relayout();
         self.artist_shelves.relayout();
         if let Some(lead) = &*self.search_lead.borrow() {
@@ -3042,6 +3239,7 @@ impl Ui {
         self.library_grid.set_bottom_inset(inset);
         self.collection_table.set_bottom_inset(inset);
         self.shelves.set_bottom_inset(inset);
+        self.home_editor.set_bottom_inset(inset);
         self.artist_shelves.set_bottom_inset(inset);
     }
 
@@ -3210,7 +3408,15 @@ struct Patch {
     queue: Option<(Vec<table::RowText>, Option<usize>)>,
     queue_badge: Option<Option<String>>,
     /// The page, its shelves, and the service they are filtered to.
-    home: Option<(HomeView, Vec<Shelf>, Option<Service>)>,
+    /// The page, its shelves, the service they are filtered to, and the Customize editor's rows
+    /// and whether Reset can act, while it is open.
+    #[allow(clippy::type_complexity)]
+    home: Option<(
+        HomeView,
+        Vec<Shelf>,
+        Option<Service>,
+        Option<(Vec<EditorRow>, bool)>,
+    )>,
     library: Option<(LibraryView, LibraryPatch, Option<Service>)>,
     /// Whether the sidebar offers the service filter, and the choice.
     filter: Option<(bool, ServiceFilter)>,
@@ -3257,10 +3463,13 @@ impl Patch {
             queue: any(Dirty::QUEUE).then(|| (table::rows(&s.queue), s.current)),
             queue_badge: any(Dirty::QUEUE).then(|| s.queue_badge()),
             home: any(Dirty::HOME).then(|| {
+                let layout = s.home_layout();
+                let can_reset = !layout.order.is_empty() || !layout.hidden.is_empty();
                 (
                     s.home_view(),
                     s.shown_home().into_owned(),
                     s.shown_service(),
+                    s.home_editing().then(|| (s.home_editor(), can_reset)),
                 )
             }),
             library: d

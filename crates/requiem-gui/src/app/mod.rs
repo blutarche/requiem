@@ -10,6 +10,8 @@ mod bar;
 mod buffering;
 mod chips;
 mod cover_grid;
+#[doc(hidden)]
+pub mod home_editor;
 mod library_bar;
 mod now_playing;
 mod palette;
@@ -210,6 +212,11 @@ define_class!(
             if let Some(sort) = sort {
                 ui::with(|ui| ui.choose_library_sort(sort));
             }
+        }
+
+        #[unsafe(method(customizeHome:))]
+        fn customize_home(&self, _sender: Option<&AnyObject>) {
+            ui::with(|ui| ui.customize_home());
         }
 
         #[unsafe(method(homeAction:))]
@@ -712,6 +719,9 @@ fn key_down(ui: &Ui, event: &NSEvent) -> bool {
     {
         return false;
     }
+    if ui.home_editor_focused() && ui.home_editor_key(event) {
+        return true;
+    }
     // Space and Return press a focused button, with keyboard navigation on.
     let on_button = responder
         .as_deref()
@@ -1064,6 +1074,7 @@ pub fn run(args: Args) {
         let mut vm = Vm::new();
         vm.intent(Intent::SetFilter(prefs::service_filter()));
         vm.intent(Intent::SetLibrarySort(prefs::library_sort()));
+        vm.intent(Intent::SetHomeLayout(prefs::home_layout()));
         (vm, Backend::Live(Live::start(backend::HOOKS)))
     };
     let ui = Ui::new(mtm, vm, backend, &delegate);

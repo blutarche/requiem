@@ -1,5 +1,6 @@
 //! Home's shelves as views. A refresh keeps the views of what did not change as the same
-//! objects, so nothing on screen is torn down and made again; a mouse drags a shelf sideways.
+//! objects, so nothing on screen is torn down and made again; a mouse drags a shelf sideways;
+//! a mouse drags a shelf's row in Customize Home into another place.
 //! AppKit views need the main thread, which only a test without the harness runs on.
 
 #[cfg(target_os = "macos")]
@@ -17,7 +18,10 @@ fn main() {
     });
     mac::appearance_changes_repaint_existing_layers(mtm);
     mac::a_refresh_keeps_the_views_of_what_did_not_change(mtm);
+    mac::a_reorder_keeps_rows_and_fills_the_visible_ones(mtm);
     mac::a_mouse_drags_a_shelf_sideways(mtm);
+    // Last: Esc leaves no release waiting, but nothing after it presses.
+    mac::a_mouse_drags_a_row_of_the_home_editor(mtm);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -32,9 +36,13 @@ mod mac {
         NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView,
         NSWindow, NSWindowStyleMask,
     };
-    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
     use requiem_core::{Collection, CollectionId, CollectionKind, Item, ProviderId, Shelf};
+    use requiem_gui::app::home_editor::{HomeEditor, LIST_TOP, PITCH};
     use requiem_gui::app::shelves::{RowViews, Shelves};
+    use requiem_gui::vm::{EditorRow, Intent, ShelfKey};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     pub fn appearance_changes_repaint_existing_layers(mtm: MainThreadMarker) {
         use requiem_gui::app::{appearance, theme};
@@ -161,6 +169,54 @@ mod mac {
         println!("shelves: unchanged rows and cards kept across a refresh");
     }
 
+    pub fn a_reorder_keeps_rows_and_fills_the_visible_ones(mtm: MainThreadMarker) {
+        // A page shorter than its shelves: the last ones start with no cards.
+        let shelves = Shelves::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(1000.0, 600.0)));
+        let titles = ["S0", "S1", "S2", "S3", "S4", "S5"];
+        let page: Vec<Shelf> = titles
+            .iter()
+            .enumerate()
+            .map(|(n, t)| shelf(t, n * 100..n * 100 + 12))
+            .collect();
+        shelves.set_shelves(&page, false);
+        let before = shelves.views();
+        assert!(
+            before[5].1.is_empty(),
+            "the last shelf is far below the page"
+        );
+        // Customize Home moves the last shelf to the top, and the second to the bottom.
+        let order = [5, 0, 2, 3, 4, 1];
+        let moved: Vec<Shelf> = order.iter().map(|&i| page[i].clone()).collect();
+        shelves.set_shelves(&moved, true);
+        let after = shelves.views();
+        assert_eq!(after.len(), 6);
+        for (new, &old) in order.iter().enumerate() {
+            assert_eq!(
+                ptr(&before[old].0),
+                ptr(&after[new].0),
+                "shelf {old} was made again"
+            );
+        }
+        // Every shelf the page shows has its cards; none is left blank.
+        let vis = shelves.view.documentVisibleRect();
+        let mut shown = 0;
+        for (new, (scroll, cards)) in after.iter().enumerate() {
+            let f = scroll.frame();
+            let on_page = f.origin.y < vis.origin.y + vis.size.height
+                && f.origin.y + f.size.height > vis.origin.y;
+            if on_page {
+                shown += 1;
+                assert!(!cards.is_empty(), "shelf {} shows blank", order[new]);
+            }
+        }
+        assert!(shown >= 2, "the page shows {shown} shelves");
+        assert!(
+            !after[0].1.is_empty(),
+            "the shelf moved to the top is blank"
+        );
+        println!("shelves: a reorder keeps every row and fills those on the page");
+    }
+
     fn mouse(ty: NSEventType, at: NSPoint, t: f64, window: &NSWindow) -> Retained<NSEvent> {
         let none: *const AnyObject = std::ptr::null();
         // SAFETY: the arguments have the types of
@@ -255,6 +311,167 @@ mod mac {
         press(&card, &window, &[(-900.0, 0.0), (-900.0, 0.0)]);
         assert_eq!(offset(), 900.0);
         println!("shelves: a mouse drag scrolls a shelf sideways");
+        window.close();
+    }
+
+    fn feed(title: &str) -> ShelfKey {
+        ShelfKey::Feed {
+            title: title.into(),
+            nth: 0,
+        }
+    }
+
+    fn key_down(code: u16, window: &NSWindow) -> Retained<NSEvent> {
+        let none: *const AnyObject = std::ptr::null();
+        let chars = NSString::from_str("\u{1b}");
+        // SAFETY: the arguments have the types of
+        // `keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:`,
+        // whose context may be nil.
+        let event: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                NSEvent::class(),
+                keyEventWithType: NSEventType::KeyDown,
+                location: NSPoint::ZERO,
+                modifierFlags: NSEventModifierFlags::empty(),
+                timestamp: 200.0f64,
+                windowNumber: window.windowNumber(),
+                context: none,
+                characters: &*chars,
+                charactersIgnoringModifiers: &*chars,
+                isARepeat: false,
+                keyCode: code
+            ]
+        };
+        event.expect("a key event")
+    }
+
+    pub fn a_mouse_drags_a_row_of_the_home_editor(mtm: MainThreadMarker) {
+        let sent: Rc<RefCell<Vec<Intent>>> = Rc::default();
+        let log = sent.clone();
+        let editor = HomeEditor::new(mtm, page_frame(), move |i| log.borrow_mut().push(i));
+        // SAFETY: a window released only when the test drops it.
+        let window = unsafe {
+            let w = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                page_frame(),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            w.setReleasedWhenClosed(false);
+            w
+        };
+        window.setContentView(Some(&editor.view));
+        let rows: Vec<EditorRow> = ["A", "B", "C", "D"]
+            .iter()
+            .map(|t| EditorRow {
+                key: feed(t),
+                title: (*t).into(),
+                count: 4,
+                art: Vec::new(),
+                hidden: false,
+            })
+            .collect();
+        editor.set(&rows, false);
+        let order = |keys: &[&str]| keys.iter().map(|t| feed(t)).collect::<Vec<_>>();
+        let take = || std::mem::take(&mut *sent.borrow_mut());
+        let at_slots = |editor: &HomeEditor| {
+            for (i, v) in editor.row_views().iter().enumerate() {
+                assert_eq!(
+                    v.frame().origin.y,
+                    LIST_TOP + i as f64 * PITCH,
+                    "row {i} is out of its slot"
+                );
+            }
+        };
+        assert_eq!(editor.order(), order(&["A", "B", "C", "D"]));
+        at_slots(&editor);
+
+        // The window's y grows upward, the list's downward: down the list is a negative dy.
+        // A down past two rows, and a little more, lands two places down.
+        let down = -(2.0 * PITCH + 10.0);
+        press(
+            &editor.row_views()[0],
+            &window,
+            &[(0.0, -20.0), (0.0, down), (0.0, down)],
+        );
+        assert_eq!(
+            take(),
+            vec![Intent::MoveShelf {
+                key: feed("A"),
+                to: 2
+            }]
+        );
+        assert_eq!(editor.order(), order(&["B", "C", "A", "D"]));
+        at_slots(&editor);
+
+        // Up to the top.
+        let up = 3.0 * PITCH;
+        press(
+            &editor.row_views()[3],
+            &window,
+            &[(0.0, 30.0), (0.0, up), (0.0, up)],
+        );
+        assert_eq!(
+            take(),
+            vec![Intent::MoveShelf {
+                key: feed("D"),
+                to: 0
+            }]
+        );
+        assert_eq!(editor.order(), order(&["D", "B", "C", "A"]));
+
+        // Far past the end stops at the last place.
+        press(
+            &editor.row_views()[0],
+            &window,
+            &[(0.0, -1000.0), (0.0, -1000.0)],
+        );
+        assert_eq!(
+            take(),
+            vec![Intent::MoveShelf {
+                key: feed("D"),
+                to: 3
+            }]
+        );
+        assert_eq!(editor.order(), order(&["B", "C", "A", "D"]));
+        at_slots(&editor);
+
+        // A press that wanders less than the slop selects the row and moves nothing.
+        press(&editor.row_views()[1], &window, &[(0.0, -3.0), (0.0, -3.0)]);
+        assert!(take().is_empty());
+        assert_eq!(editor.selected(), Some(feed("C")));
+
+        // A drop in its own slot sends nothing.
+        press(
+            &editor.row_views()[2],
+            &window,
+            &[(0.0, -20.0), (0.0, -10.0), (0.0, -10.0)],
+        );
+        assert!(take().is_empty());
+        at_slots(&editor);
+
+        // Esc while dragging puts the row back.
+        let app = NSApplication::sharedApplication(mtm);
+        let row = editor.row_views()[0].clone();
+        let b = row.bounds();
+        let start =
+            row.convertPoint_toView(NSPoint::new(b.size.width / 2.0, b.size.height / 2.0), None);
+        app.postEvent_atStart(
+            &mouse(
+                NSEventType::LeftMouseDragged,
+                NSPoint::new(start.x, start.y - 2.0 * PITCH),
+                100.01,
+                &window,
+            ),
+            false,
+        );
+        app.postEvent_atStart(&key_down(53, &window), false);
+        row.mouseDown(&mouse(NSEventType::LeftMouseDown, start, 100.0, &window));
+        assert!(take().is_empty());
+        assert_eq!(editor.order(), order(&["B", "C", "A", "D"]));
+        at_slots(&editor);
+        println!("home editor: a mouse drag moves a shelf, and Esc puts it back");
         window.close();
     }
 }

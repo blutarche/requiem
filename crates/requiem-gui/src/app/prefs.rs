@@ -2,11 +2,12 @@
 
 use objc2_foundation::{NSString, NSUserDefaults};
 
-use crate::vm::{Appearance, LibrarySort, ServiceFilter};
+use crate::vm::{Appearance, HomeLayout, LibrarySort, ServiceFilter};
 
 const SERVICE_FILTER: &str = "serviceFilter";
 const LIBRARY_SORT: &str = "librarySort";
 const APPEARANCE: &str = "appearance";
+const HOME_LAYOUT: &str = "homeLayout";
 
 /// The saved service filter; All when none is saved or the value is unknown.
 pub fn service_filter() -> ServiceFilter {
@@ -57,5 +58,21 @@ pub fn save_appearance(appearance: Appearance) {
     unsafe {
         NSUserDefaults::standardUserDefaults()
             .setObject_forKey(Some(&value), &NSString::from_str(APPEARANCE));
+    }
+}
+
+/// The saved Home layout; the feed's own when none is saved or it does not decode.
+pub fn home_layout() -> HomeLayout {
+    NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str(HOME_LAYOUT))
+        .map_or_else(HomeLayout::default, |v| HomeLayout::decode(&v.to_string()))
+}
+
+pub fn save_home_layout(layout: &HomeLayout) {
+    let value = NSString::from_str(&layout.encode());
+    // SAFETY: the value is an NSString, which user defaults can hold.
+    unsafe {
+        NSUserDefaults::standardUserDefaults()
+            .setObject_forKey(Some(&value), &NSString::from_str(HOME_LAYOUT));
     }
 }

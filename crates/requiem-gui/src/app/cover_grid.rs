@@ -9,10 +9,10 @@ use std::ops::Range;
 use std::rc::{Rc, Weak};
 
 use objc2::rc::Retained;
-use objc2::runtime::NSObject;
+use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSBorderType, NSEvent, NSFocusRingType, NSResponder, NSScrollView,
+    NSAccessibility, NSBorderType, NSEvent, NSFocusRingType, NSMenu, NSResponder, NSScrollView,
     NSTextField, NSTrackingAreaOptions, NSView, NSViewBoundsDidChangeNotification,
     NSViewFrameDidChangeNotification,
 };
@@ -26,6 +26,7 @@ use requiem_macos::artwork::Cover;
 use super::badge::{self, Badge};
 use super::shelves::{self, spoken};
 use super::theme::{self, Weight};
+use super::ui;
 use super::widgets::{self, FLEX_H, FLEX_W, rect};
 use crate::vm::{self, Service};
 
@@ -273,10 +274,39 @@ define_class!(
         fn accessibility_enabled(&self) -> bool {
             true
         }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, _event: &NSEvent) -> Option<Retained<NSMenu>> {
+            self.menu()
+        }
+
+        #[unsafe(method(gridOpen:))]
+        fn grid_open(&self, _sender: Option<&AnyObject>) {
+            self.activate();
+        }
+
+        #[unsafe(method(gridPin:))]
+        fn grid_pin(&self, _sender: Option<&AnyObject>) {
+            let c = self.ivars().collection.clone();
+            ui::with(|ui| ui.toggle_pin(c));
+        }
     }
 );
 
 impl GridCard {
+    /// Open, and a pin.
+    fn menu(&self) -> Option<Retained<NSMenu>> {
+        let id = &self.ivars().collection.id;
+        let pinned = ui::with(|ui| ui.is_pinned(id))?;
+        Some(shelves::collection_menu(
+            self.mtm(),
+            self.as_ref(),
+            sel!(gridOpen:),
+            sel!(gridPin:),
+            pinned,
+        ))
+    }
+
     /// `badge` is the collection's service, in a grid that mixes services; `artists` says the
     /// grid lists artists, whose subtitles need not say so.
     fn new(
