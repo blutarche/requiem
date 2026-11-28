@@ -34,7 +34,7 @@ mod mac {
     use objc2::{ClassType, MainThreadOnly, Message, msg_send};
     use objc2_app_kit::{
         NSApplication, NSBackingStoreType, NSButton, NSEvent, NSEventModifierFlags, NSEventType,
-        NSView, NSWindow, NSWindowStyleMask,
+        NSScreen, NSView, NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
     use requiem_core::{Collection, CollectionId, CollectionKind, Item, ProviderId, Shelf};
@@ -128,6 +128,19 @@ mod mac {
 
     fn page_frame() -> NSRect {
         NSRect::new(NSPoint::ZERO, NSSize::new(1000.0, 2000.0))
+    }
+
+    /// A window's frame, its top at the top of the main screen. With a window server, a window
+    /// never shown sits there for the server whatever its frame says, and a posted event's
+    /// place in the window is reckoned from where the server has it: anywhere else, every
+    /// posted move would land off by the difference.
+    fn window_frame(mtm: MainThreadMarker) -> NSRect {
+        let h = 600.0;
+        let top = NSScreen::mainScreen(mtm).map_or(h, |s| {
+            let f = s.frame();
+            f.origin.y + f.size.height
+        });
+        NSRect::new(NSPoint::new(0.0, top - h), NSSize::new(1000.0, h))
     }
 
     pub fn a_refresh_keeps_the_views_of_what_did_not_change(mtm: MainThreadMarker) {
@@ -305,12 +318,12 @@ mod mac {
     }
 
     pub fn a_mouse_drags_a_shelf_sideways(mtm: MainThreadMarker) {
-        let shelves = Shelves::new(mtm, page_frame());
+        let shelves = Shelves::new(mtm, window_frame(mtm));
         // SAFETY: a window released only when the test drops it.
         let window = unsafe {
             let w = NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                page_frame(),
+                window_frame(mtm),
                 NSWindowStyleMask::Borderless,
                 NSBackingStoreType::Buffered,
                 false,
@@ -392,12 +405,12 @@ mod mac {
     pub fn a_mouse_drags_a_row_of_the_home_editor(mtm: MainThreadMarker) {
         let sent: Rc<RefCell<Vec<Intent>>> = Rc::default();
         let log = sent.clone();
-        let editor = HomeEditor::new(mtm, page_frame(), move |i| log.borrow_mut().push(i));
+        let editor = HomeEditor::new(mtm, window_frame(mtm), move |i| log.borrow_mut().push(i));
         // SAFETY: a window released only when the test drops it.
         let window = unsafe {
             let w = NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                page_frame(),
+                window_frame(mtm),
                 NSWindowStyleMask::Borderless,
                 NSBackingStoreType::Buffered,
                 false,
