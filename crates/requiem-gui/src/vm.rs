@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::io;
 use std::ops::{BitOr, BitOrAssign};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use requiem_core::{
     Page, PlayState, ProviderId, Redacted, SeekTarget, Shelf, Track, TrackId,
 };
 use requiem_ipc::{UpdateState, UpdateStatus};
+use serde::{Deserialize, Serialize};
 
 pub const SEEK_STEP_SECS: i64 = 5;
 pub const VOLUME_STEP: i16 = 10;
@@ -29,6 +31,11 @@ pub const BANNER_GRACE: Duration = Duration::from_millis(800);
 pub const STUCK_AFTER: Duration = Duration::from_secs(30);
 /// How long buffering lasts before the player bar shows it; instant starts never flash.
 pub const BUFFERING_DELAY: Duration = Duration::from_millis(150);
+/// The most collections Home keeps pinned; a new pin past it drops the oldest.
+pub const MAX_PINNED: usize = 50;
+/// The saved Home layout's format version; any other is read as no layout.
+const LAYOUT_VERSION: u32 = 1;
+const PINNED_TITLE: &str = "Pinned";
 
 // The old player's menu item may still be named "Quit requiem", so this names none.
 const OUT_OF_DATE: &str = "An older Requiem player is still running. Quit it from its \
@@ -178,6 +185,30 @@ pub struct Toast {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
     Search(String),
+    /// Loads the saved Home layout at startup.
+    SetHomeLayout(HomeLayout),
+    /// Moves a Home shelf to row `to` of `home_editor()`, clamped.
+    MoveShelf {
+        key: ShelfKey,
+        to: usize,
+    },
+    /// Moves a Home shelf `delta` rows down the editor, clamped; `isize::MIN` and `isize::MAX`
+    /// send it to the top and the bottom.
+    MoveShelfBy {
+        key: ShelfKey,
+        delta: isize,
+    },
+    SetShelfHidden {
+        key: ShelfKey,
+        hidden: bool,
+    },
+    /// Home's order and hidden shelves go back to the feed's; the pins stay.
+    ResetHomeLayout,
+    /// Pins a collection to the top of Home's Pinned shelf.
+    PinToHome(Collection),
+    UnpinFromHome(CollectionId),
+    /// Opens or closes the Customize Home editor.
+    CustomizeHome(bool),
     /// Replace the queue with the tracks of `list` from item `from` on, and play the first.
     PlayFrom {
         list: List,
@@ -593,6 +624,102 @@ pub enum HomeView {
     /// Home needs a signed-in provider; each listed provider can be.
     SignedOut(Vec<ProviderId>),
     Page(PageView),
+    /// The page is ready and has shelves, and the user hid every one.
+    AllHidden,
+}
+
+/// Names a Home shelf across refreshes: the feed's shelves have no ids, only titles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ShelfKey {
+    /// A feed shelf: its title, and how many shelves of the same title came before it in the feed (0 for the first).
+    Feed { title: String, nth: usize },
+    /// The user's pinned collections.
+    Pinned,
+}
+
+/// How the user arranged Home: what is saved, apart from the feed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HomeLayout {
+    /// The saved order; may hold keys absent from today's feed.
+    pub order: Vec<ShelfKey>,
+    pub hidden: BTreeSet<ShelfKey>,
+    /// Newest pin first.
+    pub pinned: Vec<Collection>,
+}
+
+#[derive(Serialize)]
+struct LayoutOut<'a> {
+    v: u32,
+    order: &'a [ShelfKey],
+    hidden: &'a BTreeSet<ShelfKey>,
+    pinned: &'a [Collection],
+}
+
+#[derive(Deserialize)]
+struct LayoutIn {
+    v: u32,
+    #[serde(default)]
+    order: Vec<ShelfKey>,
+    #[serde(default)]
+    hidden: BTreeSet<ShelfKey>,
+    #[serde(default)]
+    pinned: Vec<Collection>,
+}
+
+impl HomeLayout {
+    /// One line of versioned JSON, for a preference.
+    pub fn encode(&self) -> String {
+        serde_json::to_string(&LayoutOut {
+            v: LAYOUT_VERSION,
+            order: &self.order,
+            hidden: &self.hidden,
+            pinned: &self.pinned,
+        })
+        .unwrap_or_default()
+    }
+
+    /// The layout `encode` wrote; anything else, or another version, is no layout.
+    pub fn decode(s: &str) -> HomeLayout {
+        let Ok(saved) = serde_json::from_str::<LayoutIn>(s.trim()) else {
+            return HomeLayout::default();
+        };
+        if saved.v != LAYOUT_VERSION {
+            return HomeLayout::default();
+        }
+        let mut layout = HomeLayout {
+            order: Vec::new(),
+            hidden: saved.hidden,
+            pinned: Vec::new(),
+        };
+        for key in saved.order {
+            if !layout.order.contains(&key) {
+                layout.order.push(key);
+            }
+        }
+        for c in saved.pinned {
+            if layout.pinned.len() < MAX_PINNED && !layout.pinned.iter().any(|p| p.id == c.id) {
+                layout.pinned.push(c);
+            }
+        }
+        layout
+    }
+
+    fn is_default(&self) -> bool {
+        self.order.is_empty() && self.hidden.is_empty() && self.pinned.is_empty()
+    }
+}
+
+/// A shelf's row in the Customize Home editor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorRow {
+    pub key: ShelfKey,
+    /// "Pinned" for `ShelfKey::Pinned`.
+    pub title: String,
+    /// The items in the shelf, unfiltered.
+    pub count: usize,
+    /// The artwork URLs of the first up to 3 items that have one.
+    pub art: Vec<String>,
+    pub hidden: bool,
 }
 
 /// Settings' browser-session form, while it is open.
@@ -807,6 +934,8 @@ pub struct UiState {
     pub library_chip: LibraryChip,
     pub library_text: String,
     pub library_sort: LibrarySort,
+    home_layout: HomeLayout,
+    home_editing: bool,
 }
 
 impl Default for UiState {
@@ -843,6 +972,8 @@ impl Default for UiState {
             library_chip: LibraryChip::All,
             library_text: String::new(),
             library_sort: LibrarySort::Recent,
+            home_layout: HomeLayout::default(),
+            home_editing: false,
         }
     }
 }
@@ -931,6 +1062,7 @@ impl UiState {
             PaletteAction::AddToQueue => can.player && selection.result,
             PaletteAction::VolumeUp | PaletteAction::VolumeDown => can.player,
             PaletteAction::ClearQueue => self.edit_command(QueueEdit::Clear).is_some(),
+            PaletteAction::CustomizeHome => !self.home_editor_keys().is_empty(),
             PaletteAction::FocusSearch
             | PaletteAction::ShowHome
             | PaletteAction::ShowSearch
@@ -1066,30 +1198,192 @@ impl UiState {
         }
     }
 
-    /// Home's shelves as the filter leaves them: the cards of the shelves it empties are gone
-    /// with them, and the rest keep their order. `List::Shelf` indexes this list.
+    /// Home's shelves as the user arranged them and the filter leaves them: hidden shelves are
+    /// gone, the cards of the shelves the filter empties are gone with them, and the rest keep
+    /// their order. `List::Shelf` indexes this list.
     pub fn shown_home(&self) -> Cow<'_, [Shelf]> {
-        match self.shown_service() {
-            None => Cow::Borrowed(&self.home.shelves),
-            Some(s) => Cow::Owned(
-                self.home
-                    .shelves
-                    .iter()
-                    .filter_map(|shelf| {
-                        let items: Vec<Item> = shelf
-                            .items
-                            .iter()
-                            .filter(|i| s.owns(item_provider(i)))
-                            .cloned()
-                            .collect();
-                        (!items.is_empty()).then(|| Shelf {
-                            title: shelf.title.clone(),
-                            items,
-                        })
-                    })
-                    .collect(),
-            ),
+        if self.home_layout.is_default() && self.shown_service().is_none() {
+            return Cow::Borrowed(&self.home.shelves);
         }
+        Cow::Owned(
+            self.shown_home_parts()
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect(),
+        )
+    }
+
+    /// The key of each shelf of `shown_home`, in its order.
+    pub fn shown_home_keys(&self) -> Vec<ShelfKey> {
+        self.shown_home_parts()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    fn shown_home_parts(&self) -> Vec<(ShelfKey, Shelf)> {
+        let service = self.shown_service();
+        self.home_arranged()
+            .into_iter()
+            .filter(|(key, _)| !self.home_layout.hidden.contains(key))
+            .filter_map(|(key, shelf)| match service {
+                None => Some((key, shelf.into_owned())),
+                Some(s) => {
+                    let items: Vec<Item> = shelf
+                        .items
+                        .iter()
+                        .filter(|i| s.owns(item_provider(i)))
+                        .cloned()
+                        .collect();
+                    (!items.is_empty()).then(|| {
+                        (
+                            key,
+                            Shelf {
+                                title: shelf.title.clone(),
+                                items,
+                            },
+                        )
+                    })
+                }
+            })
+            .collect()
+    }
+
+    /// Every shelf Home has, hidden or not and whole, in the user's order: the saved order
+    /// first, then the shelves it does not name in the feed's order, Pinned ahead of them.
+    fn home_arranged(&self) -> Vec<(ShelfKey, Cow<'_, Shelf>)> {
+        let layout = &self.home_layout;
+        let mut all: Vec<(ShelfKey, Cow<'_, Shelf>)> = Vec::new();
+        if !layout.pinned.is_empty() {
+            all.push((
+                ShelfKey::Pinned,
+                Cow::Owned(Shelf {
+                    title: PINNED_TITLE.to_owned(),
+                    items: layout
+                        .pinned
+                        .iter()
+                        .cloned()
+                        .map(Item::Collection)
+                        .collect(),
+                }),
+            ));
+        }
+        let mut seen: Vec<(&str, usize)> = Vec::new();
+        for shelf in &self.home.shelves {
+            let nth = match seen.iter_mut().find(|(t, _)| *t == shelf.title) {
+                Some((_, n)) => {
+                    *n += 1;
+                    *n - 1
+                }
+                None => {
+                    seen.push((&shelf.title, 1));
+                    0
+                }
+            };
+            let key = ShelfKey::Feed {
+                title: shelf.title.clone(),
+                nth,
+            };
+            all.push((key, Cow::Borrowed(shelf)));
+        }
+        // Stable: shelves the order does not name keep their place after those it does.
+        all.sort_by_key(|(key, _)| {
+            layout
+                .order
+                .iter()
+                .position(|k| k == key)
+                .unwrap_or(usize::MAX)
+        });
+        all
+    }
+
+    /// The shelves the Customize Home editor lists: all Home has with something in them,
+    /// hidden ones too and whatever the filter, in the user's order.
+    pub fn home_editor(&self) -> Vec<EditorRow> {
+        self.home_arranged()
+            .into_iter()
+            .filter(|(_, shelf)| !shelf.items.is_empty())
+            .map(|(key, shelf)| EditorRow {
+                hidden: self.home_layout.hidden.contains(&key),
+                title: shelf.title.clone(),
+                count: shelf.items.len(),
+                art: shelf
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Item::Track(t) => t.artwork_url.clone(),
+                        Item::Collection(c) => c.artwork_url.clone(),
+                    })
+                    .take(3)
+                    .collect(),
+                key,
+            })
+            .collect()
+    }
+
+    fn home_editor_keys(&self) -> Vec<ShelfKey> {
+        self.home_arranged()
+            .into_iter()
+            .filter(|(_, shelf)| !shelf.items.is_empty())
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    pub fn home_layout(&self) -> &HomeLayout {
+        &self.home_layout
+    }
+
+    /// The Customize Home editor is open, and Home has shelves to arrange.
+    pub fn home_editing(&self) -> bool {
+        self.home_editing && !self.home_editor_keys().is_empty()
+    }
+
+    pub fn is_pinned(&self, id: &CollectionId) -> bool {
+        self.home_layout.pinned.iter().any(|c| c.id == *id)
+    }
+
+    /// Home has shelves with items, and every one is hidden.
+    fn home_all_hidden(&self) -> bool {
+        let keys = self.home_editor_keys();
+        !keys.is_empty() && keys.iter().all(|k| self.home_layout.hidden.contains(k))
+    }
+
+    /// Moves `key` to row `to` of the editor, clamped, and says whether Home's order changed.
+    /// The saved keys that Home lacks today stay beside the neighbour they followed.
+    fn move_shelf(&mut self, key: &ShelfKey, to: usize) -> bool {
+        let rows = self.home_editor_keys();
+        let Some(from) = rows.iter().position(|k| k == key) else {
+            return false;
+        };
+        let mut order = rows.clone();
+        let moved = order.remove(from);
+        order.insert(to.min(order.len()), moved);
+        if order == rows {
+            return false;
+        }
+        let mut prev: Option<&ShelfKey> = None;
+        for saved in &self.home_layout.order {
+            if !rows.contains(saved) {
+                let at = prev
+                    .and_then(|p| order.iter().position(|k| k == p))
+                    .map_or(0, |i| i + 1);
+                order.insert(at, saved.clone());
+            }
+            prev = Some(saved);
+        }
+        self.home_layout.order = order;
+        true
+    }
+
+    fn move_shelf_by(&mut self, key: &ShelfKey, delta: isize) -> bool {
+        let rows = self.home_editor_keys();
+        let Some(from) = rows.iter().position(|k| k == key) else {
+            return false;
+        };
+        let to = (from as isize)
+            .saturating_add(delta)
+            .clamp(0, rows.len() as isize - 1);
+        self.move_shelf(key, to as usize)
     }
 
     /// The providers Sign In applies to: the signed-out ones, and every one when the Library or
@@ -1131,7 +1425,10 @@ impl UiState {
                 sign_in_required: true,
                 ..
             } => HomeView::SignedOut(self.sign_in_offers()),
-            _ => HomeView::Page(self.home.view()),
+            _ => match self.home.view() {
+                PageView::Ready if self.home_all_hidden() => HomeView::AllHidden,
+                page => HomeView::Page(page),
+            },
         }
     }
 
@@ -2167,11 +2464,82 @@ impl Vm {
                 }
                 Vec::new()
             }
+            Intent::SetHomeLayout(mut layout) => {
+                layout = HomeLayout::decode(&layout.encode());
+                self.set_home_layout(layout);
+                Vec::new()
+            }
+            Intent::MoveShelf { key, to } => {
+                if self.ui.move_shelf(&key, to) {
+                    self.dirty |= Dirty::HOME;
+                }
+                Vec::new()
+            }
+            Intent::MoveShelfBy { key, delta } => {
+                if self.ui.move_shelf_by(&key, delta) {
+                    self.dirty |= Dirty::HOME;
+                }
+                Vec::new()
+            }
+            Intent::SetShelfHidden { key, hidden } => {
+                let layout = &mut self.ui.home_layout;
+                let changed = if hidden {
+                    layout.hidden.insert(key)
+                } else {
+                    layout.hidden.remove(&key)
+                };
+                if changed {
+                    self.dirty |= Dirty::HOME;
+                }
+                Vec::new()
+            }
+            Intent::ResetHomeLayout => {
+                let layout = &mut self.ui.home_layout;
+                if !layout.order.is_empty() || !layout.hidden.is_empty() {
+                    layout.order.clear();
+                    layout.hidden.clear();
+                    self.dirty |= Dirty::HOME;
+                }
+                Vec::new()
+            }
+            Intent::PinToHome(collection) => {
+                let layout = &mut self.ui.home_layout;
+                let before = layout.clone();
+                layout.pinned.retain(|c| c.id != collection.id);
+                layout.pinned.insert(0, collection);
+                layout.pinned.truncate(MAX_PINNED);
+                if !layout.order.contains(&ShelfKey::Pinned) {
+                    layout.order.insert(0, ShelfKey::Pinned);
+                }
+                layout.hidden.remove(&ShelfKey::Pinned);
+                if *layout != before {
+                    self.dirty |= Dirty::HOME;
+                }
+                Vec::new()
+            }
+            Intent::UnpinFromHome(id) => {
+                let pinned = &mut self.ui.home_layout.pinned;
+                let before = pinned.len();
+                pinned.retain(|c| c.id != id);
+                if pinned.len() != before {
+                    self.dirty |= Dirty::HOME;
+                }
+                Vec::new()
+            }
+            Intent::CustomizeHome(open) => {
+                let open = open && !self.ui.home_editor_keys().is_empty();
+                self.set_home_editing(open);
+                Vec::new()
+            }
             Intent::Visit(place) => {
+                if place != Place::Home {
+                    self.set_home_editing(false);
+                }
                 self.ui.place = place;
                 self.fetch_place()
             }
             Intent::OpenCollection { collection, from } => {
+                self.set_home_editing(false);
                 let previous = match self.ui.collection.take() {
                     Some(mut page) if from == Place::Collection => {
                         // Its answer is dropped with the slot's, so it is asked again on return.
@@ -2207,6 +2575,7 @@ impl Vm {
                 Vec::new()
             }
             Intent::CollectionBack => {
+                self.set_home_editing(false);
                 let Some(previous) = self.ui.collection.as_mut().and_then(|c| c.previous.take())
                 else {
                     return Vec::new();
@@ -2248,6 +2617,20 @@ impl Vm {
                 vec![Command::SignOut { provider }]
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn set_home_layout(&mut self, layout: HomeLayout) {
+        if self.ui.home_layout != layout {
+            self.ui.home_layout = layout;
+            self.dirty |= Dirty::HOME;
+        }
+    }
+
+    fn set_home_editing(&mut self, open: bool) {
+        if self.ui.home_editing != open {
+            self.ui.home_editing = open;
+            self.dirty |= Dirty::HOME;
         }
     }
 
@@ -3212,10 +3595,12 @@ pub enum PaletteAction {
     VolumeUp,
     VolumeDown,
     ClearQueue,
+    /// Shows Home and opens its editor.
+    CustomizeHome,
 }
 
 impl PaletteAction {
-    pub const ALL: [PaletteAction; 23] = [
+    pub const ALL: [PaletteAction; 24] = [
         PaletteAction::PlayPause,
         PaletteAction::Next,
         PaletteAction::Previous,
@@ -3239,6 +3624,7 @@ impl PaletteAction {
         PaletteAction::VolumeUp,
         PaletteAction::VolumeDown,
         PaletteAction::ClearQueue,
+        PaletteAction::CustomizeHome,
     ];
 
     pub fn label(self) -> &'static str {
@@ -3270,6 +3656,7 @@ impl PaletteAction {
             PaletteAction::VolumeUp => "Volume up",
             PaletteAction::VolumeDown => "Volume down",
             PaletteAction::ClearQueue => "Clear queue",
+            PaletteAction::CustomizeHome => "Customize Home",
         }
     }
 
@@ -3294,6 +3681,7 @@ impl PaletteAction {
             PaletteAction::VolumeUp => "⌘↑",
             PaletteAction::VolumeDown => "⌘↓",
             PaletteAction::ClearQueue => "",
+            PaletteAction::CustomizeHome => "",
         }
     }
 
@@ -3392,7 +3780,7 @@ mod tests {
         });
         // Without a selection, Play selected and Add to queue wait; with no account, so do the
         // sign-in actions and the service filter, and Refresh waits for a browse page.
-        assert_eq!(runnable(&vm, none).len(), PaletteAction::ALL.len() - 10);
+        assert_eq!(runnable(&vm, none).len(), PaletteAction::ALL.len() - 11);
         let queue_row = Selection {
             row: true,
             result: false,
@@ -3403,7 +3791,7 @@ mod tests {
             row: true,
             result: true,
         };
-        assert_eq!(runnable(&vm, result).len(), PaletteAction::ALL.len() - 8);
+        assert_eq!(runnable(&vm, result).len(), PaletteAction::ALL.len() - 9);
     }
 
     /// A vm with `n` results from a completed search.
@@ -4586,7 +4974,7 @@ mod tests {
             keys,
             [
                 "Space", "⌘→", "⌘←", "↩", "⌘↩", "⌘F", "⌘1", "⌘2", "⌘3", "⌘4", "⌘L", "⌘,", "", "",
-                "", "⌘R", "", "", "", "", "⌘↑", "⌘↓", ""
+                "", "⌘R", "", "", "", "", "⌘↑", "⌘↓", "", ""
             ]
         );
     }
@@ -8704,5 +9092,490 @@ mod tests {
         assert_eq!(vm.ui().shown_results().len(), 6);
         assert!(vm.take_dirty().contains(Dirty::RESULTS));
         assert_eq!(vm.ui().filter, ONLY_SPOTIFY);
+    }
+
+    fn feed_key(title: &str, nth: usize) -> ShelfKey {
+        ShelfKey::Feed {
+            title: title.into(),
+            nth,
+        }
+    }
+
+    fn key(title: &str) -> ShelfKey {
+        feed_key(title, 0)
+    }
+
+    /// One shelf per title, each with the one YouTube Music track named after it.
+    fn lettered(titles: &[&str]) -> Vec<Shelf> {
+        titles
+            .iter()
+            .map(|t| shelf(t, vec![Item::Track(from(&provider(), t))]))
+            .collect()
+    }
+
+    fn shown_titles(vm: &Vm) -> Vec<String> {
+        vm.ui()
+            .shown_home()
+            .iter()
+            .map(|s| s.title.clone())
+            .collect()
+    }
+
+    fn editor_titles(vm: &Vm) -> Vec<String> {
+        vm.ui().home_editor().into_iter().map(|r| r.title).collect()
+    }
+
+    fn play_shelf(vm: &mut Vm, shelf: usize) -> Vec<Command> {
+        vm.intent(Intent::PlayFrom {
+            list: List::Shelf(shelf),
+            from: 0,
+        })
+    }
+
+    fn enqueued_id(cmds: &[Command]) -> String {
+        match cmds.first() {
+            Some(Command::Enqueue { tracks, .. }) => tracks[0].id.id.clone(),
+            other => panic!("expected an Enqueue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn home_keeps_the_feeds_order_without_a_layout() {
+        let vm = home_with(mixed_home());
+        assert_eq!(
+            shown_titles(&vm),
+            ["Liked", "Quick picks", "Mixes", "Nothing"]
+        );
+        assert!(matches!(vm.ui().shown_home(), Cow::Borrowed(_)));
+        assert_eq!(
+            vm.ui().shown_home_keys(),
+            [
+                key("Liked"),
+                key("Quick picks"),
+                key("Mixes"),
+                key("Nothing")
+            ]
+        );
+        assert_eq!(editor_titles(&vm), ["Liked", "Quick picks", "Mixes"]);
+        assert!(!vm.ui().home_editing());
+        assert_eq!(*vm.ui().home_layout(), HomeLayout::default());
+    }
+
+    #[test]
+    fn a_shelf_moves_to_a_row_and_the_rows_clamp() {
+        let mut vm = home_with(lettered(&["A", "B", "C", "D"]));
+        vm.intent(Intent::MoveShelf {
+            key: key("D"),
+            to: 1,
+        });
+        assert!(vm.take_dirty().contains(Dirty::HOME));
+        assert_eq!(shown_titles(&vm), ["A", "D", "B", "C"]);
+        assert_eq!(
+            vm.ui().home_layout().order,
+            [key("A"), key("D"), key("B"), key("C")]
+        );
+        vm.intent(Intent::MoveShelf {
+            key: key("A"),
+            to: 99,
+        });
+        assert_eq!(shown_titles(&vm), ["D", "B", "C", "A"]);
+        vm.take_dirty();
+        // Where it already is: nothing changes.
+        vm.intent(Intent::MoveShelf {
+            key: key("A"),
+            to: 3,
+        });
+        assert_eq!(vm.take_dirty(), Dirty::NONE);
+        // A shelf Home lacks stays put.
+        vm.intent(Intent::MoveShelf {
+            key: key("Z"),
+            to: 0,
+        });
+        assert_eq!(vm.take_dirty(), Dirty::NONE);
+    }
+
+    #[test]
+    fn a_shelf_moves_by_rows_to_the_top_and_to_the_bottom() {
+        let mut vm = home_with(lettered(&["A", "B", "C", "D"]));
+        let by = |vm: &mut Vm, k: &str, delta: isize| {
+            vm.intent(Intent::MoveShelfBy { key: key(k), delta });
+        };
+        by(&mut vm, "B", 1);
+        assert_eq!(shown_titles(&vm), ["A", "C", "B", "D"]);
+        by(&mut vm, "B", -2);
+        assert_eq!(shown_titles(&vm), ["B", "A", "C", "D"]);
+        by(&mut vm, "B", -1);
+        assert_eq!(
+            shown_titles(&vm),
+            ["B", "A", "C", "D"],
+            "clamped at the top"
+        );
+        by(&mut vm, "A", 10);
+        assert_eq!(shown_titles(&vm), ["B", "C", "D", "A"]);
+        by(&mut vm, "D", isize::MIN);
+        assert_eq!(shown_titles(&vm), ["D", "B", "C", "A"]);
+        by(&mut vm, "D", isize::MAX);
+        assert_eq!(shown_titles(&vm), ["B", "C", "A", "D"]);
+    }
+
+    #[test]
+    fn a_hidden_shelf_leaves_home_but_not_the_editor() {
+        let mut vm = home_with(lettered(&["A", "B", "C"]));
+        vm.intent(Intent::SetShelfHidden {
+            key: key("B"),
+            hidden: true,
+        });
+        assert!(vm.take_dirty().contains(Dirty::HOME));
+        assert_eq!(shown_titles(&vm), ["A", "C"]);
+        assert_eq!(vm.ui().shown_home_keys(), [key("A"), key("C")]);
+        let rows = vm.ui().home_editor();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.title.as_str(), r.hidden))
+                .collect::<Vec<_>>(),
+            [("A", false), ("B", true), ("C", false)]
+        );
+        assert_eq!(rows[1].count, 1);
+
+        // Shown again, and showing twice changes nothing.
+        vm.intent(Intent::SetShelfHidden {
+            key: key("B"),
+            hidden: false,
+        });
+        assert_eq!(shown_titles(&vm), ["A", "B", "C"]);
+        vm.take_dirty();
+        vm.intent(Intent::SetShelfHidden {
+            key: key("B"),
+            hidden: false,
+        });
+        assert_eq!(vm.take_dirty(), Dirty::NONE);
+    }
+
+    #[test]
+    fn the_editor_shows_up_to_three_covers() {
+        let mut items: Vec<Item> = (0..5)
+            .map(|i| {
+                let mut c = collection(&format!("c{i}"));
+                c.artwork_url = (i != 1).then(|| format!("art{i}"));
+                Item::Collection(c)
+            })
+            .collect();
+        items.insert(0, Item::Track(track("t", 1)));
+        let vm = home_with(vec![shelf("Mixes", items)]);
+        let rows = vm.ui().home_editor();
+        assert_eq!(rows[0].count, 6);
+        assert_eq!(rows[0].art, ["art0", "art2", "art3"]);
+    }
+
+    #[test]
+    fn a_card_plays_from_the_shelf_now_at_its_index() {
+        let mut vm = home_with(lettered(&["A", "B", "C"]));
+        vm.intent(Intent::MoveShelf {
+            key: key("C"),
+            to: 0,
+        });
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 0)), "C");
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 2)), "B");
+        vm.intent(Intent::SetShelfHidden {
+            key: key("C"),
+            hidden: true,
+        });
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 0)), "A");
+        assert!(play_shelf(&mut vm, 2).is_empty());
+    }
+
+    #[test]
+    fn the_filter_applies_after_the_arrangement() {
+        let s = spotify();
+        let mut vm = home_with(vec![
+            shelf("A", vec![Item::Track(from(&s, "a"))]),
+            shelf("B", vec![Item::Track(from(&provider(), "b"))]),
+            shelf("C", vec![Item::Track(from(&s, "c"))]),
+        ]);
+        vm.intent(Intent::MoveShelf {
+            key: key("C"),
+            to: 0,
+        });
+        vm.intent(Intent::SetFilter(ONLY_SPOTIFY));
+        assert_eq!(shown_titles(&vm), ["C", "A"]);
+        assert_eq!(vm.ui().shown_home_keys(), [key("C"), key("A")]);
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 0)), "c");
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 1)), "a");
+        // The editor lists every shelf whatever the filter.
+        assert_eq!(editor_titles(&vm), ["C", "A", "B"]);
+        vm.intent(Intent::SetShelfHidden {
+            key: key("C"),
+            hidden: true,
+        });
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 0)), "a");
+    }
+
+    #[test]
+    fn shelves_of_one_title_are_keyed_by_their_place_in_the_feed() {
+        let mut vm = home_with(vec![
+            shelf("Mix", vec![Item::Track(from(&provider(), "first"))]),
+            shelf("Other", vec![Item::Track(from(&provider(), "o"))]),
+            shelf("Mix", vec![Item::Track(from(&provider(), "second"))]),
+        ]);
+        assert_eq!(
+            vm.ui().shown_home_keys(),
+            [feed_key("Mix", 0), key("Other"), feed_key("Mix", 1)]
+        );
+        vm.intent(Intent::MoveShelf {
+            key: feed_key("Mix", 1),
+            to: 0,
+        });
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 0)), "second");
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 1)), "first");
+        vm.intent(Intent::SetShelfHidden {
+            key: feed_key("Mix", 0),
+            hidden: true,
+        });
+        assert_eq!(shown_titles(&vm), ["Mix", "Other"]);
+        assert_eq!(enqueued_id(&play_shelf(&mut vm, 0)), "second");
+    }
+
+    #[test]
+    fn a_saved_shelf_the_feed_lacks_keeps_its_place_for_when_it_returns() {
+        let mut vm = home_with(lettered(&["A", "B", "C"]));
+        vm.intent(Intent::SetHomeLayout(HomeLayout {
+            order: vec![key("C"), key("Gone"), key("A"), key("B")],
+            ..HomeLayout::default()
+        }));
+        assert!(vm.take_dirty().contains(Dirty::HOME));
+        assert_eq!(shown_titles(&vm), ["C", "A", "B"]);
+        vm.intent(Intent::MoveShelf {
+            key: key("B"),
+            to: 1,
+        });
+        assert_eq!(shown_titles(&vm), ["C", "B", "A"]);
+        assert_eq!(
+            vm.ui().home_layout().order,
+            [key("C"), key("Gone"), key("B"), key("A")]
+        );
+
+        let cmds = vm.intent(Intent::Refresh);
+        let fetches = browses(&cmds);
+        let [(req, Page::Home)] = fetches.as_slice() else {
+            panic!("expected a Home fetch");
+        };
+        let mut back = lettered(&["A", "B", "C"]);
+        back.insert(1, lettered(&["Gone"]).remove(0));
+        vm.apply(results(*req, Page::Home, back));
+        assert_eq!(shown_titles(&vm), ["C", "Gone", "B", "A"]);
+    }
+
+    #[test]
+    fn a_new_feed_shelf_goes_after_the_saved_ones_in_the_feeds_order() {
+        let mut vm = home_with(lettered(&["A", "B", "N1", "N2"]));
+        vm.intent(Intent::SetHomeLayout(HomeLayout {
+            order: vec![key("B"), key("A")],
+            ..HomeLayout::default()
+        }));
+        assert_eq!(shown_titles(&vm), ["B", "A", "N1", "N2"]);
+    }
+
+    #[test]
+    fn pinning_adds_a_pinned_shelf_at_the_top_that_moves_and_hides_like_any() {
+        let mut vm = home_with(lettered(&["A", "B"]));
+        vm.intent(Intent::PinToHome(collection("p1")));
+        assert!(vm.take_dirty().contains(Dirty::HOME));
+        assert_eq!(shown_titles(&vm), ["Pinned", "A", "B"]);
+        assert_eq!(
+            vm.ui().shown_home_keys(),
+            [ShelfKey::Pinned, key("A"), key("B")]
+        );
+        assert!(vm.ui().is_pinned(&collection("p1").id));
+        assert!(!vm.ui().is_pinned(&collection("p2").id));
+
+        vm.intent(Intent::PinToHome(collection("p2")));
+        let ids = |vm: &Vm| -> Vec<String> {
+            vm.ui().shown_home()[0]
+                .items
+                .iter()
+                .map(|i| match i {
+                    Item::Collection(c) => c.id.id.clone(),
+                    Item::Track(_) => panic!("a track"),
+                })
+                .collect()
+        };
+        assert_eq!(ids(&vm), ["p2", "p1"], "newest first");
+        // Pinning again moves it to the front without a second copy.
+        vm.intent(Intent::PinToHome(collection("p1")));
+        assert_eq!(ids(&vm), ["p1", "p2"]);
+        vm.take_dirty();
+        vm.intent(Intent::PinToHome(collection("p1")));
+        assert_eq!(vm.take_dirty(), Dirty::NONE);
+
+        // It moves and hides as any shelf; a new pin shows it again where it was left.
+        vm.intent(Intent::MoveShelf {
+            key: ShelfKey::Pinned,
+            to: 2,
+        });
+        assert_eq!(shown_titles(&vm), ["A", "B", "Pinned"]);
+        vm.intent(Intent::SetShelfHidden {
+            key: ShelfKey::Pinned,
+            hidden: true,
+        });
+        assert_eq!(shown_titles(&vm), ["A", "B"]);
+        assert_eq!(editor_titles(&vm), ["A", "B", "Pinned"]);
+        vm.intent(Intent::PinToHome(collection("p3")));
+        assert_eq!(shown_titles(&vm), ["A", "B", "Pinned"]);
+
+        vm.intent(Intent::UnpinFromHome(collection("p1").id));
+        vm.intent(Intent::UnpinFromHome(collection("p2").id));
+        vm.intent(Intent::UnpinFromHome(collection("p3").id));
+        assert_eq!(shown_titles(&vm), ["A", "B"]);
+        assert_eq!(editor_titles(&vm), ["A", "B"]);
+        vm.take_dirty();
+        vm.intent(Intent::UnpinFromHome(collection("p3").id));
+        assert_eq!(vm.take_dirty(), Dirty::NONE);
+    }
+
+    #[test]
+    fn a_pin_past_the_cap_drops_the_oldest() {
+        let mut vm = home_with(lettered(&["A"]));
+        for i in 0..MAX_PINNED + 3 {
+            vm.intent(Intent::PinToHome(collection(&format!("p{i}"))));
+        }
+        let pinned = &vm.ui().home_layout().pinned;
+        assert_eq!(pinned.len(), MAX_PINNED);
+        assert_eq!(pinned[0].id.id, format!("p{}", MAX_PINNED + 2));
+        assert_eq!(pinned[MAX_PINNED - 1].id.id, "p3");
+    }
+
+    #[test]
+    fn a_pinned_shelf_goes_through_the_filter_with_the_rest() {
+        let mut vm = home_with(lettered(&["A"]));
+        vm.intent(Intent::PinToHome(collection_of(&spotify(), "sp")));
+        vm.intent(Intent::PinToHome(collection("yt")));
+        vm.intent(Intent::SetFilter(ONLY_SPOTIFY));
+        assert_eq!(shown_titles(&vm), ["Pinned"]);
+        assert_eq!(vm.ui().shown_home()[0].items.len(), 1);
+        assert_eq!(vm.ui().home_editor()[0].count, 2);
+    }
+
+    #[test]
+    fn reset_clears_the_order_and_the_hidden_but_keeps_the_pins() {
+        let mut vm = home_with(lettered(&["A", "B", "C"]));
+        vm.intent(Intent::PinToHome(collection("p")));
+        vm.intent(Intent::MoveShelf {
+            key: key("C"),
+            to: 0,
+        });
+        vm.intent(Intent::SetShelfHidden {
+            key: key("A"),
+            hidden: true,
+        });
+        vm.take_dirty();
+        vm.intent(Intent::ResetHomeLayout);
+        assert!(vm.take_dirty().contains(Dirty::HOME));
+        assert_eq!(shown_titles(&vm), ["Pinned", "A", "B", "C"]);
+        assert_eq!(vm.ui().home_layout().pinned.len(), 1);
+        assert!(vm.ui().home_layout().order.is_empty());
+        assert!(vm.ui().home_layout().hidden.is_empty());
+        vm.intent(Intent::ResetHomeLayout);
+        assert_eq!(vm.take_dirty(), Dirty::NONE);
+    }
+
+    #[test]
+    fn home_says_when_every_shelf_is_hidden() {
+        let mut vm = home_with(mixed_home());
+        assert_eq!(vm.ui().home_view(), HomeView::Page(PageView::Ready));
+        for k in ["Liked", "Quick picks", "Mixes"] {
+            vm.intent(Intent::SetShelfHidden {
+                key: key(k),
+                hidden: true,
+            });
+        }
+        // The empty shelf has nothing to hide.
+        assert_eq!(vm.ui().home_view(), HomeView::AllHidden);
+        assert!(!vm.ui().home_editing());
+        vm.intent(Intent::CustomizeHome(true));
+        assert!(vm.ui().home_editing());
+        vm.intent(Intent::SetShelfHidden {
+            key: key("Mixes"),
+            hidden: false,
+        });
+        assert_eq!(vm.ui().home_view(), HomeView::Page(PageView::Ready));
+
+        // A page that is not ready, or has no shelves, is not "all hidden".
+        let (vm, _) = home();
+        assert_eq!(vm.ui().home_view(), HomeView::Page(PageView::Loading));
+        let vm = home_with(Vec::new());
+        assert_eq!(vm.ui().home_view(), HomeView::Page(PageView::Ready));
+    }
+
+    #[test]
+    fn the_editor_opens_only_with_shelves_and_closes_on_leaving_home() {
+        let mut vm = home_with(Vec::new());
+        vm.intent(Intent::CustomizeHome(true));
+        assert!(!vm.ui().home_editing());
+        assert_eq!(vm.take_dirty(), Dirty::NONE);
+        let none = Selection::default();
+        assert!(!vm.ui().can_run(PaletteAction::CustomizeHome, none));
+
+        let mut vm = home_with(lettered(&["A"]));
+        assert!(vm.ui().can_run(PaletteAction::CustomizeHome, none));
+        vm.intent(Intent::CustomizeHome(true));
+        assert!(vm.ui().home_editing());
+        assert!(vm.take_dirty().contains(Dirty::HOME));
+        vm.intent(Intent::Visit(Place::Home));
+        assert!(vm.ui().home_editing());
+        vm.intent(Intent::Visit(Place::Library));
+        assert!(!vm.ui().home_editing());
+        assert!(vm.take_dirty().contains(Dirty::HOME));
+        vm.intent(Intent::Visit(Place::Home));
+        assert!(!vm.ui().home_editing());
+
+        vm.intent(Intent::CustomizeHome(true));
+        vm.intent(Intent::CustomizeHome(false));
+        assert!(!vm.ui().home_editing());
+    }
+
+    #[test]
+    fn a_layout_encodes_as_one_line_and_decodes_to_itself() {
+        let layout = HomeLayout {
+            order: vec![ShelfKey::Pinned, feed_key("Made\nfor \"you\"", 1), key("é")],
+            hidden: [key("Mixes"), ShelfKey::Pinned].into_iter().collect(),
+            pinned: vec![collection("p1"), collection_of(&spotify(), "p2")],
+        };
+        let line = layout.encode();
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert!(line.starts_with("{\"v\":1"));
+        assert_eq!(HomeLayout::decode(&line), layout);
+        let empty = HomeLayout::default();
+        assert_eq!(HomeLayout::decode(&empty.encode()), empty);
+    }
+
+    #[test]
+    fn a_saved_layout_that_is_garbage_or_from_another_version_is_no_layout() {
+        for bad in [
+            "",
+            "   ",
+            "nonsense",
+            "{",
+            "[]",
+            "null",
+            r#"{"order":[]}"#,
+            r#"{"v":2,"order":["Pinned"]}"#,
+            r#"{"v":0,"order":["Pinned"]}"#,
+            r#"{"v":1,"order":"Pinned"}"#,
+            r#"{"v":1,"order":[{"Feed":{"title":1}}]}"#,
+        ] {
+            assert_eq!(HomeLayout::decode(bad), HomeLayout::default(), "{bad:?}");
+        }
+        let good = HomeLayout::decode(r#"{"v":1,"order":["Pinned","Pinned"]}"#);
+        assert_eq!(
+            good.order,
+            [ShelfKey::Pinned],
+            "a repeated key is read once"
+        );
+    }
+
+    #[test]
+    fn the_customize_home_action_is_listed() {
+        assert_eq!(PaletteAction::CustomizeHome.label(), "Customize Home");
+        assert!(PaletteAction::filter("customize").contains(&PaletteAction::CustomizeHome));
     }
 }

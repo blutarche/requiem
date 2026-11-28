@@ -834,6 +834,10 @@ impl Ui {
             PaletteAction::VolumeUp => self.intent(Intent::VolumeBy(vm::VOLUME_STEP)),
             PaletteAction::VolumeDown => self.intent(Intent::VolumeBy(-vm::VOLUME_STEP)),
             PaletteAction::ClearQueue => self.edit_queue(QueueEdit::Clear),
+            PaletteAction::CustomizeHome => {
+                self.show(AppView::Home);
+                self.intent(Intent::CustomizeHome(true));
+            }
         }
     }
 
@@ -1037,7 +1041,7 @@ impl Ui {
                     self.sign_in(provider);
                 }
             }
-            HomeView::Page(_) => self.intent(Intent::Refresh),
+            HomeView::Page(_) | HomeView::AllHidden => self.intent(Intent::Refresh),
         }
     }
 
@@ -1723,6 +1727,18 @@ impl Ui {
                     }),
                 );
             }
+            HomeView::AllHidden => {
+                page_state(
+                    &self.home_state,
+                    Icon::Home,
+                    &PageView::Ready,
+                    "Home",
+                    only,
+                    || {
+                        with(|ui| ui.home_action(0));
+                    },
+                );
+            }
             HomeView::Page(page) => {
                 page_state(&self.home_state, Icon::Home, page, "Home", only, || {
                     with(|ui| ui.home_action(0));
@@ -1932,6 +1948,7 @@ impl Ui {
             match self.view.get() {
                 AppView::Home => match ui.home_view() {
                     HomeView::SignedOut(_) => PageView::Ready,
+                    HomeView::AllHidden => PageView::Ready,
                     HomeView::Page(page) => page,
                 },
                 AppView::Library => match ui.library_view() {

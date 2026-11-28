@@ -2950,6 +2950,7 @@ dependencies = [
  "requiem-ipc",
  "requiem-macos",
  "requiem-update",
+ "serde",
  "serde_json",
  "ureq",
  "zbus",
