@@ -64,6 +64,16 @@ impl CoverGrid {
                     open(&store, item.position(), from);
                 }
             });
+            let (weak, store, h) = (item.downgrade(), store_.clone(), holder.downgrade());
+            widgets::on_menu(&holder, move |x, y| {
+                let (Some(item), Some(store), Some(h)) =
+                    (weak.upgrade(), store.upgrade(), h.upgrade())
+                else {
+                    return;
+                };
+                // Read now: the holder shows whichever card the grid last bound to it.
+                menu(&h, x, y, &store, item.position(), from);
+            });
         });
         let side_ = side.clone();
         factory.connect_bind(move |_, item| {
@@ -235,10 +245,31 @@ impl CoverGrid {
     }
 }
 
+fn collection(store: &gio::ListStore, pos: u32) -> Option<Collection> {
+    let obj = store.item(pos).and_downcast::<glib::BoxedAnyObject>()?;
+    Some(obj.borrow::<Entry>().collection.clone())
+}
+
 fn open(store: &gio::ListStore, pos: u32, from: Place) {
-    let Some(obj) = store.item(pos).and_downcast::<glib::BoxedAnyObject>() else {
+    if let Some(collection) = collection(store, pos) {
+        super::ui::with(|ui| ui.open_collection(collection, from));
+    }
+}
+
+/// A card's right-click: Open, and Pin to Home or Unpin from Home.
+fn menu(widget: &gtk::Box, x: f64, y: f64, store: &gio::ListStore, pos: u32, from: Place) {
+    let Some(c) = collection(store, pos) else {
         return;
     };
-    let collection = obj.borrow::<Entry>().collection.clone();
-    super::ui::with(|ui| ui.open_collection(collection, from));
+    let Some(pin) = super::ui::with(|ui| ui.pin_item(&c)) else {
+        return;
+    };
+    let open: widgets::MenuItem = (
+        "Open".into(),
+        true,
+        Box::new(move || {
+            super::ui::with(|ui| ui.open_collection(c.clone(), from));
+        }),
+    );
+    widgets::popup_sections(widget, x, y, vec![vec![open], vec![pin]]);
 }

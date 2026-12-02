@@ -40,11 +40,16 @@ pub enum Icon {
     ExternalLink,
     BookOpen,
     ClipboardPaste,
+    Grip,
+    Eye,
+    EyeOff,
+    Pin,
+    Sliders,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 22] = [
+    pub const ALL: [Icon; 27] = [
         Icon::Play,
         Icon::Pause,
         Icon::SkipBack,
@@ -67,6 +72,11 @@ impl Icon {
         Icon::ExternalLink,
         Icon::BookOpen,
         Icon::ClipboardPaste,
+        Icon::Grip,
+        Icon::Eye,
+        Icon::EyeOff,
+        Icon::Pin,
+        Icon::Sliders,
     ];
 
     fn svg(self) -> &'static str {
@@ -93,6 +103,11 @@ impl Icon {
             Icon::ExternalLink => include_str!("../../assets/icons/external-link.svg"),
             Icon::BookOpen => include_str!("../../assets/icons/book-open.svg"),
             Icon::ClipboardPaste => include_str!("../../assets/icons/clipboard-paste.svg"),
+            Icon::Grip => GRIP,
+            Icon::Eye => EYE,
+            Icon::EyeOff => EYE_OFF,
+            Icon::Pin => PIN,
+            Icon::Sliders => SLIDERS,
         }
     }
 
@@ -118,6 +133,25 @@ impl Icon {
         cr.restore().ok();
     }
 }
+
+// Lucide 0.469.0 (ISC, as assets/icons/LICENSE): grip-vertical, eye, eye-off, pin and
+// sliders-horizontal, kept here rather than in the assets the macOS window shares.
+const GRIP: &str = r#"<circle cx="9" cy="12" r="1" /><circle cx="9" cy="5" r="1" />
+<circle cx="9" cy="19" r="1" /><circle cx="15" cy="12" r="1" /><circle cx="15" cy="5" r="1" />
+<circle cx="15" cy="19" r="1" />"#;
+const EYE: &str = r#"<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+<circle cx="12" cy="12" r="3" />"#;
+const EYE_OFF: &str = r#"<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
+<path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
+<path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
+<path d="m2 2 20 20" />"#;
+const PIN: &str = r#"<line x1="12" x2="12" y1="17" y2="22" />
+<path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />"#;
+const SLIDERS: &str = r#"<line x1="21" x2="14" y1="4" y2="4" /><line x1="10" x2="3" y1="4" y2="4" />
+<line x1="21" x2="12" y1="12" y2="12" /><line x1="8" x2="3" y1="12" y2="12" />
+<line x1="21" x2="16" y1="20" y2="20" /><line x1="12" x2="3" y1="20" y2="20" />
+<line x1="14" x2="14" y1="2" y2="6" /><line x1="8" x2="8" y1="10" y2="14" />
+<line x1="16" x2="16" y1="18" y2="22" />"#;
 
 /// An icon `size` pixels square in the CSS colour of its widget (class `icon`).
 pub fn icon(icon: Icon, size: i32) -> gtk::DrawingArea {
@@ -829,6 +863,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_inline_icons_keep_every_shape() {
+        let count = |i: Icon| parse(i.svg()).len();
+        assert_eq!(count(Icon::Grip), 6);
+        assert_eq!(count(Icon::Eye), 2);
+        assert_eq!(count(Icon::EyeOff), 4);
+        assert_eq!(count(Icon::Pin), 2);
+        assert_eq!(count(Icon::Sliders), 9);
+        // The eye's outline is four arcs: two long lids and the small round corners between.
+        let Op::Path(eye) = &parse(Icon::Eye.svg())[0] else {
+            panic!("the eye is a path");
+        };
+        assert_eq!(
+            eye.iter().filter(|s| matches!(s, Seg::Arc { .. })).count(),
+            4
+        );
     }
 
     #[test]

@@ -181,7 +181,8 @@ fn card_h() -> i32 {
 /// What a strip shows and where it is.
 pub struct Model {
     surface: Surface,
-    shelf: usize,
+    /// Its index in the shelves last set, which a rearranged Home changes.
+    shelf: Cell<usize>,
     items: Vec<Item>,
     grid: bool,
     artists: bool,
@@ -536,44 +537,71 @@ fn make_column(model: &Rc<Model>, c: usize) -> Column {
     }
 }
 
-/// Clicks on a card: open or play; on Home, a track's right-click offers Play and Add.
+/// Clicks on a card: open or play; on Home, a track's right-click offers Play and Add, and a
+/// collection's anywhere offers Open and Pin to Home.
 fn hook_card(w: &gtk::Box, model: &Rc<Model>, index: usize) {
-    let (surface, shelf) = (model.surface, model.shelf);
+    let surface = model.surface;
+    let m = model.clone();
     widgets::on_click(w, move |_| {
+        let shelf = m.shelf.get();
         ui::with(|ui| ui.card_clicked(surface, shelf, index));
     });
-    if surface == Surface::Home && matches!(model.items.get(index), Some(Item::Track(_))) {
-        let weak = w.downgrade();
-        widgets::on_menu(w, move |x, y| {
-            let Some(w) = weak.upgrade() else { return };
-            let player = ui::with(|ui| ui.playback().1.player).unwrap_or(false);
-            widgets::popup_menu(
-                &w,
-                x,
-                y,
-                vec![
-                    (
-                        "Play".into(),
-                        player,
-                        Box::new(move || {
-                            ui::with(|ui| ui.card_clicked(surface, shelf, index));
-                        }),
-                    ),
-                    (
-                        "Add to Queue".into(),
-                        player,
-                        Box::new(move || {
-                            ui::with(|ui| ui.append_row(List::Shelf(shelf), index));
-                        }),
-                    ),
-                ],
-            );
-        });
+    let weak = w.downgrade();
+    match model.items.get(index) {
+        Some(Item::Track(_)) if surface == Surface::Home => {
+            let m = model.clone();
+            widgets::on_menu(w, move |x, y| {
+                let Some(w) = weak.upgrade() else { return };
+                let shelf = m.shelf.get();
+                let player = ui::with(|ui| ui.playback().1.player).unwrap_or(false);
+                widgets::popup_menu(
+                    &w,
+                    x,
+                    y,
+                    vec![
+                        (
+                            "Play".into(),
+                            player,
+                            Box::new(move || {
+                                ui::with(|ui| ui.card_clicked(surface, shelf, index));
+                            }),
+                        ),
+                        (
+                            "Add to Queue".into(),
+                            player,
+                            Box::new(move || {
+                                ui::with(|ui| ui.append_row(List::Shelf(shelf), index));
+                            }),
+                        ),
+                    ],
+                );
+            });
+        }
+        Some(Item::Collection(c)) => {
+            let (m, c) = (model.clone(), c.clone());
+            widgets::on_menu(w, move |x, y| {
+                let Some(w) = weak.upgrade() else { return };
+                let shelf = m.shelf.get();
+                let open: widgets::MenuItem = (
+                    "Open".into(),
+                    true,
+                    Box::new(move || {
+                        ui::with(|ui| ui.card_clicked(surface, shelf, index));
+                    }),
+                );
+                let Some(pin) = ui::with(|ui| ui.pin_item(&c)) else {
+                    return;
+                };
+                widgets::popup_sections(&w, x, y, vec![vec![open], vec![pin]]);
+            });
+        }
+        Some(Item::Track(_)) | None => {}
     }
 }
 
 /// A shelf on the page: its title row and its strip.
 struct Section {
+    title: String,
     root: gtk::Box,
     strip: Strip,
     items: usize,
@@ -583,6 +611,8 @@ pub struct Shelves {
     pub root: gtk::ScrolledWindow,
     content: gtk::Box,
     lead: RefCell<Option<gtk::Widget>>,
+    /// After the shelves, as Home's Customize Home button.
+    tail: RefCell<Option<gtk::Widget>>,
     sections: Rc<RefCell<Vec<Section>>>,
     shelves: RefCell<Vec<Shelf>>,
     surface: Surface,
@@ -613,10 +643,18 @@ impl Shelves {
         adj.connect_value_changed(move |_| w());
         let w = watch.clone();
         adj.connect_changed(move |_| w());
+        // Shown again, as Home after its editor or another page: placed anew, maybe moved.
+        let (s, c) = (Rc::downgrade(&sections), content.downgrade());
+        root.connect_map(move |scroll| {
+            if let (Some(s), Some(c)) = (s.upgrade(), c.upgrade()) {
+                mark_near_after_layout(&s, scroll, &c);
+            }
+        });
         Shelves {
             root,
             content,
             lead: RefCell::new(None),
+            tail: RefCell::new(None),
             sections,
             shelves: RefCell::new(Vec::new()),
             surface,
@@ -635,37 +673,91 @@ impl Shelves {
         }
     }
 
-    /// Shows `shelves`; `same` keeps the scroll, for new shelves of the same page.
+    /// Puts `tail` after the shelves, or takes it away.
+    pub fn set_tail(&self, tail: Option<gtk::Widget>) {
+        if let Some(old) = self.tail.borrow_mut().take() {
+            self.content.remove(&old);
+        }
+        if let Some(t) = tail {
+            self.content.append(&t);
+            *self.tail.borrow_mut() = Some(t);
+        }
+    }
+
+    /// Shows `shelves`; `same` keeps the scroll, for new shelves of the same page. A shelf
+    /// shown before with the same cards keeps its views, wherever it now goes.
     pub fn set_shelves(&self, shelves: &[Shelf], same: bool) {
         let keep = same.then(|| self.root.vadjustment().value());
-        let mut sections = self.sections.borrow_mut();
-        for s in sections.drain(..) {
-            self.content.remove(&s.root);
-        }
+        let mut old: Vec<Option<Section>> =
+            self.sections.borrow_mut().drain(..).map(Some).collect();
         let artists_section = |s: &Shelf| !s.items.is_empty() && s.items.iter().all(is_artist);
         let mixed = vm::mixed(
             shelves
                 .iter()
                 .flat_map(|s| s.items.iter().map(vm::item_provider)),
         );
+        let mut sections = Vec::new();
+        // Each new shelf, and each kept one that moved: their old place says nothing of where
+        // they are now.
+        let mut placed_anew = Vec::new();
         for (i, shelf) in shelves.iter().enumerate() {
             if shelf.items.is_empty() {
                 continue;
             }
-            let model = Model {
-                surface: self.surface,
-                shelf: i,
-                items: shelf.items.clone(),
-                grid: is_grid(shelf),
-                artists: artists_section(shelf),
-                mixed,
+            let kept = old.iter().position(|s| {
+                s.as_ref().is_some_and(|s| {
+                    s.title == shelf.title
+                        && s.strip
+                            .model()
+                            .is_some_and(|m| m.mixed == mixed && m.items == shelf.items)
+                })
+            });
+            let s = match kept.and_then(|at| old[at].take()) {
+                Some(s) => {
+                    if let Some(m) = s.strip.model() {
+                        m.shelf.set(i);
+                    }
+                    s
+                }
+                None => {
+                    let model = Model {
+                        surface: self.surface,
+                        shelf: Cell::new(i),
+                        items: shelf.items.clone(),
+                        grid: is_grid(shelf),
+                        artists: artists_section(shelf),
+                        mixed,
+                    };
+                    section(&shelf.title, model)
+                }
             };
-            sections.push(section(&shelf.title, model));
+            placed_anew.push(kept != Some(sections.len()));
+            sections.push(s);
         }
-        for s in sections.iter() {
-            self.content.append(&s.root);
+        for s in old.into_iter().flatten() {
+            self.content.remove(&s.root);
         }
-        drop(sections);
+        // In order, after the lead and before the tail.
+        let mut after: Option<gtk::Widget> = self.lead.borrow().clone();
+        for s in &sections {
+            if s.root.parent().is_some() {
+                self.content.reorder_child_after(&s.root, after.as_ref());
+            } else {
+                self.content.insert_child_after(&s.root, after.as_ref());
+            }
+            after = Some(s.root.clone().upcast());
+        }
+        if let Some(tail) = &*self.tail.borrow() {
+            self.content.reorder_child_after(tail, after.as_ref());
+        }
+        // Near until placed, so a shelf moved into view does not wait for a scroll to fill;
+        // the pass after layout lets go of those that ended up far.
+        for (s, anew) in sections.iter().zip(placed_anew) {
+            if anew {
+                s.strip.set_near(true);
+            }
+        }
+        *self.sections.borrow_mut() = sections;
         *self.shelves.borrow_mut() = shelves.to_vec();
         let adj = self.root.vadjustment();
         match keep {
@@ -675,19 +767,7 @@ impl Shelves {
             }
             None => adj.set_value(0.0),
         }
-        let sections = Rc::downgrade(&self.sections);
-        let (scroll, content) = (self.root.downgrade(), self.content.downgrade());
-        theme::later(move || {
-            if let (Some(s), Some(scroll), Some(content)) =
-                (sections.upgrade(), scroll.upgrade(), content.upgrade())
-            {
-                mark_near(&s.borrow(), &scroll, &content);
-            }
-        });
-        // Before the first allocation nothing is placed yet; strips start near.
-        for s in self.sections.borrow().iter() {
-            s.strip.set_near(true);
-        }
+        mark_near_after_layout(&self.sections, &self.root, &self.content);
     }
 
     /// The item `index` of shelf `shelf`, as last set.
@@ -704,7 +784,7 @@ impl Shelves {
     pub fn item_at(&self, row: usize, col: usize) -> Option<(usize, usize)> {
         let sections = self.sections.borrow();
         let s = sections.get(row)?;
-        let shelf = s.strip.model()?.shelf;
+        let shelf = s.strip.model()?.shelf.get();
         (col < s.items).then_some((shelf, col))
     }
 
@@ -757,21 +837,45 @@ impl Shelves {
 
 /// Marks the strips within a screen of the visible part of `scroll` near, and the rest not.
 /// Spans are measured in `content`, the box `scroll` shows: the viewport around it moves it
-/// by the scroll, and only after this runs.
+/// by the scroll, and only after this runs. A strip not placed yet has no height, and stays
+/// near.
 fn mark_near(sections: &[Section], scroll: &gtk::ScrolledWindow, content: &gtk::Box) {
     let adj = scroll.vadjustment();
     let (top, page) = (adj.value(), adj.page_size().max(1.0));
     for s in sections {
         let near = match widgets::span_in(&s.strip, content) {
-            Some((y, h)) => y + h >= top - page && y <= top + 2.0 * page,
-            None => true,
+            Some((y, h)) if h > 0.0 => y + h >= top - page && y <= top + 2.0 * page,
+            _ => true,
         };
         s.strip.set_near(near);
     }
 }
 
+/// `mark_near` once the shelves are placed where they now go: at the second frame from now,
+/// after the first one's layout. A reorder leaves the content as tall as it was, so the
+/// scroll's own signals would not run it.
+fn mark_near_after_layout(
+    sections: &Rc<RefCell<Vec<Section>>>,
+    scroll: &gtk::ScrolledWindow,
+    content: &gtk::Box,
+) {
+    let (s, c) = (Rc::downgrade(sections), content.downgrade());
+    let frames = Cell::new(0);
+    scroll.add_tick_callback(move |scroll, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        if let (Some(s), Some(c)) = (s.upgrade(), c.upgrade()) {
+            mark_near(&s.borrow(), scroll, &c);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 fn section(title: &str, model: Model) -> Section {
     let items = model.items.len();
+    let surface = model.surface;
     let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     head.set_margin_start(PAD as i32);
@@ -822,7 +926,48 @@ fn section(title: &str, model: Model) -> Section {
     }));
     prev.set_visible(false);
     next.set_visible(false);
+    if surface == Surface::Home {
+        // Its place on Home, from its title.
+        let (label, s) = (t.downgrade(), strip.downgrade());
+        widgets::on_menu(&t, move |x, y| {
+            if let (Some(label), Some(m)) = (label.upgrade(), s.upgrade().and_then(|s| s.model())) {
+                ui::with(|ui| ui.shelf_menu(&label, x, y, m.shelf.get()));
+            }
+        });
+    }
     root.append(&head);
     root.append(&strip);
-    Section { root, strip, items }
+    Section {
+        title: title.to_owned(),
+        root,
+        strip,
+        items,
+    }
+}
+
+#[cfg(test)]
+impl Shelves {
+    pub fn titles(&self) -> Vec<String> {
+        self.sections
+            .borrow()
+            .iter()
+            .map(|s| s.title.clone())
+            .collect()
+    }
+
+    /// The titles of the shelves in the visible part of the page that show no card.
+    pub fn blank_on_screen(&self) -> Vec<String> {
+        let adj = self.root.vadjustment();
+        let (top, bottom) = (adj.value(), adj.value() + adj.page_size());
+        self.sections
+            .borrow()
+            .iter()
+            .filter(|s| {
+                widgets::span_in(&s.strip, &self.content)
+                    .is_none_or(|(y, h)| h <= 0.0 || (y < bottom && y + h > top))
+            })
+            .filter(|s| s.strip.imp().columns.borrow().is_empty())
+            .map(|s| s.title.clone())
+            .collect()
+    }
 }

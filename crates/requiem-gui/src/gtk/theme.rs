@@ -281,6 +281,18 @@ listview.cards > row:hover, gridview.cards > child:hover { background-color: $ro
 .card.selected, listview.cards > row:selected, gridview.cards > child:selected { box-shadow: inset 0 0 0 2px $accent; }
 listview.cards > row:focus, gridview.cards > child:focus { outline: none; }
 
+/* Customize Home */
+.editor-row { background-color: $lead; border-radius: 10px; padding: 0 10px 0 12px; }
+.editor-row.lifted { background-color: $lead-hover; box-shadow: 0 8px 24px $palette-shadow; }
+.editor-row.selected { box-shadow: inset 0 0 0 2px $accent; }
+.editor-row.lifted.selected { box-shadow: inset 0 0 0 2px $accent, 0 8px 24px $palette-shadow; }
+.editor-row .grip { color: $muted2; }
+.editor-title { font-size: 14px; font-weight: 500; }
+/* A ring of the row's colour sets each cover of a fan off the one behind it. */
+.cover.fan { border-radius: 6px; box-shadow: 0 0 0 1px $lead, 0 1px 4px $toast-shadow; }
+button.quiet { background: none; border: none; box-shadow: none; border-radius: 6px; min-height: 30px; padding: 0 8px; color: $muted; font-weight: 600; }
+button.quiet:hover { background-color: $hover; color: $ink; }
+
 /* Song tables */
 .table-head { background-color: $head; border-radius: 6px 6px 0 0; min-height: 32px; padding: 0 12px; }
 .table-head label { color: $muted; font-size: 11px; font-weight: 600; letter-spacing: 1px; }
@@ -341,6 +353,7 @@ listview.songs > row:selected:focus { outline: none; }
 scrollbar { background: none; border: none; }
 scrollbar slider { background-color: $line2; min-width: 6px; min-height: 6px; border-radius: 3px; }
 popover.menu contents { background-color: $popover; }
+popover.menu separator.menu-line { background-color: $line; min-height: 1px; margin: 4px 0; }
 "#;
 
 fn tokens(mode: Mode) -> Tokens {
