@@ -908,6 +908,10 @@ impl Ui {
     /// A change to Home's arrangement: shown at once, and kept for the next launch unless a
     /// demo.
     fn arrange(&self, intent: Intent) {
+        if self.view.get() == AppView::Home && !self.vm.borrow().ui().home_editing() {
+            // Closing a shelf popover can otherwise focus the footer and scroll to it.
+            self.shelves.root.grab_focus();
+        }
         self.run(intent);
         if !self.demo() {
             prefs::save_home_layout(self.vm.borrow().ui().home_layout());
