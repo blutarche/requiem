@@ -383,10 +383,7 @@ impl Installation {
                         crate::stage::Ran::Exited(status, out)
                             if status.success()
                                 && (arg != "--version"
-                                    || out.trim() == format!("{n} {}", manifest.version)) =>
-                        {
-                            ()
-                        }
+                                    || out.trim() == format!("{n} {}", manifest.version)) => {}
                         _ => return Err(bad(format!("{n} {arg} failed or version mismatch"))),
                     }
                 }

@@ -23,11 +23,11 @@ fn main() {
         }
     };
     #[cfg(target_os = "linux")]
-    if !args.uses_demo_data() {
-        if let Err(e) = requiem_update::linux::startup() {
-            eprintln!("requiem-gui: update recovery: {e}");
-            std::process::exit(1);
-        }
+    if !args.uses_demo_data()
+        && let Err(e) = requiem_update::linux::startup()
+    {
+        eprintln!("requiem-gui: update recovery: {e}");
+        std::process::exit(1);
     }
     #[cfg(target_os = "macos")]
     requiem_gui::app::run(args);
