@@ -1466,37 +1466,17 @@ impl Ui {
         );
     }
 
-    /// The shelves Home shows, as keys, and the editor's order of every shelf.
-    fn home_orders(&self) -> (Vec<vm::ShelfKey>, Vec<vm::ShelfKey>) {
-        let vm = self.vm.borrow();
-        let ui = vm.ui();
-        let shown: Vec<vm::ShelfKey> = ui
-            .shown_home_keys()
-            .into_iter()
-            .zip(ui.shown_home().iter())
-            .filter(|(_, s)| !s.items.is_empty())
-            .map(|(k, _)| k)
-            .collect();
-        let all = ui.home_editor().into_iter().map(|r| r.key).collect();
-        (shown, all)
-    }
-
     /// Whether Home's shelf `shelf`, as `List::Shelf` counts, can move up and down among the
     /// shelves shown; `None` while the editor is open or for no such shelf.
     pub fn home_shelf_moves(&self, shelf: usize) -> Option<(bool, bool)> {
-        if self.vm.borrow().ui().home_editing() {
+        let vm = self.vm.borrow();
+        let ui = vm.ui();
+        if ui.home_editing() {
             return None;
         }
-        let key = self
-            .vm
-            .borrow()
-            .ui()
-            .shown_home_keys()
-            .get(shelf)
-            .cloned()?;
-        let (shown, _) = self.home_orders();
-        let at = shown.iter().position(|k| *k == key)?;
-        Some((at > 0, at + 1 < shown.len()))
+        let key = ui.shown_home_keys().into_iter().nth(shelf)?;
+        let (up, down) = ui.home_shelf_steps(&key);
+        Some((up.is_some(), down.is_some()))
     }
 
     /// A Home shelf title's menu item, for shelf `shelf` as `List::Shelf` counts. Up and Down
@@ -1505,16 +1485,9 @@ impl Ui {
         let Some(key) = self.vm.borrow().ui().shown_home_keys().get(shelf).cloned() else {
             return;
         };
-        let (shown, all) = self.home_orders();
-        let step = |by: isize| -> Option<isize> {
-            let at = shown.iter().position(|k| *k == key)? as isize;
-            let next = shown.get(usize::try_from(at + by).ok()?)?;
-            let from = all.iter().position(|k| *k == key)? as isize;
-            Some(all.iter().position(|k| k == next)? as isize - from)
-        };
         let delta = match action {
-            TitleAction::Up => step(-1),
-            TitleAction::Down => step(1),
+            TitleAction::Up => self.vm.borrow().ui().home_shelf_steps(&key).0,
+            TitleAction::Down => self.vm.borrow().ui().home_shelf_steps(&key).1,
             TitleAction::Top => Some(isize::MIN),
             TitleAction::Bottom => Some(isize::MAX),
             TitleAction::Hide => {

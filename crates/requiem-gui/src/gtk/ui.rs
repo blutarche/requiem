@@ -994,34 +994,35 @@ impl Ui {
 
     /// The right-click on Home's shelf `shelf`'s title: its moves, Hide, and Customize Home.
     pub fn shelf_menu(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64, shelf: usize) {
-        let (key, title, at, n) = {
+        let (key, title, up, down) = {
             let vm = self.vm.borrow();
             let ui = vm.ui();
             let Some(key) = ui.shown_home_keys().into_iter().nth(shelf) else {
                 return;
             };
-            let rows = ui.home_editor();
-            let Some(at) = rows.iter().position(|r| r.key == key) else {
+            let Some(row) = ui.home_editor().into_iter().find(|row| row.key == key) else {
                 return;
             };
-            (key, rows[at].title.clone(), at, rows.len())
+            let (up, down) = ui.home_shelf_steps(&key);
+            (key, row.title, up, down)
         };
-        let item = |label: &str, on: bool, delta: isize| -> widgets::MenuItem {
+        let item = |label: &str, delta: Option<isize>| -> widgets::MenuItem {
             let k = key.clone();
             (
                 label.into(),
-                on,
+                delta.is_some(),
                 Box::new(move || {
-                    with(|ui| ui.move_shelf_by(k.clone(), delta));
+                    if let Some(delta) = delta {
+                        with(|ui| ui.move_shelf_by(k.clone(), delta));
+                    }
                 }),
             )
         };
-        let (up, down) = (at > 0, at + 1 < n);
         let moves = vec![
-            item("Move Up", up, -1),
-            item("Move Down", down, 1),
-            item("Move to Top", up, isize::MIN),
-            item("Move to Bottom", down, isize::MAX),
+            item("Move Up", up),
+            item("Move Down", down),
+            item("Move to Top", up.map(|_| isize::MIN)),
+            item("Move to Bottom", down.map(|_| isize::MAX)),
         ];
         let hide: widgets::MenuItem = (
             format!("Hide \u{201c}{title}\u{201d}"),

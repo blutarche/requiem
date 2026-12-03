@@ -1221,6 +1221,29 @@ impl UiState {
             .collect()
     }
 
+    /// The offsets in editor order to the preceding and following visible shelves.
+    pub fn home_shelf_steps(&self, key: &ShelfKey) -> (Option<isize>, Option<isize>) {
+        let shown: Vec<_> = self
+            .shown_home_parts()
+            .into_iter()
+            .filter(|(_, shelf)| !shelf.items.is_empty())
+            .map(|(key, _)| key)
+            .collect();
+        let Some(at) = shown.iter().position(|k| k == key) else {
+            return (None, None);
+        };
+        let all = self.home_editor_keys();
+        let index = |key: &ShelfKey| all.iter().position(|k| k == key).map(|i| i as isize);
+        let Some(from) = index(key) else {
+            return (None, None);
+        };
+        let offset = |neighbor| index(neighbor).map(|to| to - from);
+        (
+            at.checked_sub(1).and_then(|i| offset(&shown[i])),
+            shown.get(at + 1).and_then(offset),
+        )
+    }
+
     fn shown_home_parts(&self) -> Vec<(ShelfKey, Shelf)> {
         let service = self.shown_service();
         self.home_arranged()
@@ -9408,7 +9431,10 @@ mod tests {
             .expect("Home refreshes after sign-out");
         vm.apply(results(req, Page::Home, lettered(&["A"])));
 
-        assert_eq!(vm.ui().home_layout().pinned, [remaining.clone()]);
+        assert_eq!(
+            vm.ui().home_layout().pinned,
+            std::slice::from_ref(&remaining)
+        );
         assert_eq!(vm.ui().shown_home()[0].items, [Item::Collection(remaining)]);
     }
 
