@@ -2724,6 +2724,7 @@ mod tests {
         let dragged = moved(&start, 0, 2);
         assert_eq!(ui.editor.keys(), dragged);
         assert_eq!(vm_rows(&ui), dragged);
+        ui.editor.assert_accessible_order();
         pump(Duration::from_millis(300));
         let settled: Vec<f64> = (0..n).map(|i| i as f64 * Editor::PITCH).collect();
         assert_eq!(

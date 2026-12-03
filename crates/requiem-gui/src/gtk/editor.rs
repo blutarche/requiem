@@ -451,7 +451,6 @@ impl RowList {
                 Some(o) => o.clone(),
                 None => {
                     let row = Row::new(r.key.clone());
-                    row.root.set_parent(self);
                     let y = i as f64 * PITCH;
                     row.y.set(y);
                     row.target.set(y);
@@ -465,6 +464,12 @@ impl RowList {
             if !next.iter().any(|n| Rc::ptr_eq(n, o)) {
                 o.root.unparent();
             }
+        }
+        // GTK exposes the widget sibling order to assistive technology.
+        let mut previous = None;
+        for row in &next {
+            row.root.insert_after(self, previous);
+            previous = Some(&row.root);
         }
         let keys = |v: &[Rc<Row>]| v.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
         let changed = keys(&old) != keys(&next);
@@ -824,6 +829,15 @@ impl Editor {
 impl Editor {
     pub fn keys(&self) -> Vec<ShelfKey> {
         self.list.keys()
+    }
+
+    pub fn assert_accessible_order(&self) {
+        let mut child = self.list.first_child();
+        for row in self.list.imp().rows.borrow().iter() {
+            assert_eq!(child.as_ref(), Some(row.root.upcast_ref()));
+            child = child.and_then(|widget| widget.next_sibling());
+        }
+        assert!(child.is_none());
     }
 
     pub fn labels(&self) -> Vec<String> {
