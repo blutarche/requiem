@@ -2815,6 +2815,7 @@ impl Vm {
         match slot {
             Slot::Home => {
                 self.ui.home = browse;
+                self.set_home_editing(self.ui.home_editing());
                 self.dirty |= Dirty::HOME;
             }
             Slot::Library => {
@@ -2947,6 +2948,7 @@ impl Vm {
             self.ui.top_artist = None;
         }
         self.ui.home = Browse::default();
+        self.set_home_editing(false);
         self.ui.library = Browse::default();
         self.ui.accounts.clear();
         self.ui.setup = None;
@@ -9567,6 +9569,30 @@ mod tests {
         assert_eq!(vm.ui().home_view(), HomeView::Page(PageView::Loading));
         let vm = home_with(Vec::new());
         assert_eq!(vm.ui().home_view(), HomeView::Page(PageView::Ready));
+    }
+
+    #[test]
+    fn a_reconnect_does_not_reopen_the_home_editor() {
+        let mut vm = home_with(lettered(&["A"]));
+        vm.intent(Intent::CustomizeHome(true));
+        assert!(vm.ui().home_editing());
+
+        vm.link(Link::Connected);
+        let req = vm
+            .take_commands()
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                Command::Browse {
+                    req,
+                    page: Page::Home,
+                } => Some(req),
+                _ => None,
+            })
+            .expect("Home refreshes on reconnect");
+        vm.apply(results(req, Page::Home, lettered(&["A"])));
+
+        assert_eq!(shown_titles(&vm), ["A"]);
+        assert!(!vm.ui().home_editing());
     }
 
     #[test]
