@@ -2973,6 +2973,14 @@ impl Vm {
                 .collect::<Vec<_>>()
         };
         let was = signed_in(&self.ui);
+        if changed && was.iter().any(|(id, _)| *id == provider) {
+            let pins = &mut self.ui.home_layout.pinned;
+            let before = pins.len();
+            pins.retain(|pin| pin.id.provider != provider);
+            if pins.len() != before {
+                self.dirty |= Dirty::HOME;
+            }
+        }
         let was_filter = self.ui.shown_filter();
         let known = match self.ui.accounts.iter_mut().find(|(p, _)| *p == provider) {
             Some(entry) => {
@@ -9373,6 +9381,35 @@ mod tests {
             ..HomeLayout::default()
         }));
         assert_eq!(shown_titles(&vm), ["B", "A", "N1", "N2"]);
+    }
+
+    #[test]
+    fn signing_out_removes_only_that_accounts_pins() {
+        let mut vm = home_with(lettered(&["A"]));
+        let private = collection_of(&spotify(), "private");
+        let remaining = collection("remaining");
+        vm.intent(Intent::PinToHome(private.clone()));
+        vm.intent(Intent::PinToHome(remaining.clone()));
+
+        vm.apply(Event::Account {
+            provider: spotify(),
+            state: AccountState::SignedOut,
+        });
+        let req = vm
+            .take_commands()
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                Command::Browse {
+                    req,
+                    page: Page::Home,
+                } => Some(req),
+                _ => None,
+            })
+            .expect("Home refreshes after sign-out");
+        vm.apply(results(req, Page::Home, lettered(&["A"])));
+
+        assert_eq!(vm.ui().home_layout().pinned, [remaining.clone()]);
+        assert_eq!(vm.ui().shown_home()[0].items, [Item::Collection(remaining)]);
     }
 
     #[test]

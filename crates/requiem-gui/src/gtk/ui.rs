@@ -1636,8 +1636,10 @@ impl Ui {
 
     pub fn receive(&self, batch: Vec<Msg>) {
         let mut raise = false;
+        let save_pins = !self.demo();
         let cmds = {
             let mut vm = self.vm.borrow_mut();
+            let pins_before = vm.ui().home_layout().pinned.len();
             for m in batch {
                 match m {
                     Msg::Event(ev) => vm.apply(ev),
@@ -1645,6 +1647,9 @@ impl Ui {
                     Msg::Update(status) => vm.update(status),
                     Msg::Raise => raise = true,
                 }
+            }
+            if save_pins && vm.ui().home_layout().pinned.len() != pins_before {
+                prefs::save_home_layout(vm.ui().home_layout());
             }
             vm.take_commands()
         };
