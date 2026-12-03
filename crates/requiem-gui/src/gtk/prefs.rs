@@ -1,7 +1,11 @@
 //! What the window keeps between launches: `key=value` lines in
 //! `$XDG_CONFIG_HOME/requiem/window.conf` (`~/.config` without it).
 
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::vm::{Appearance, HomeLayout, LibrarySort, ServiceFilter};
 
@@ -24,7 +28,7 @@ fn path() -> Option<PathBuf> {
 }
 
 fn read() -> Vec<(String, String)> {
-    let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+    let Some(text) = path().and_then(|p| fs::read_to_string(p).ok()) else {
         return Vec::new();
     };
     parse(&text)
@@ -52,14 +56,34 @@ fn set(key: &str, value: &str) {
         Some(pair) => pair.1 = value.to_owned(),
         None => pairs.push((key.to_owned(), value.to_owned())),
     }
-    let text = render(&pairs);
-    let saved = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, text));
-    if let Err(e) = saved {
+    if let Err(e) = write(&path, &render(&pairs)) {
         eprintln!("requiem-gui: cannot save {}: {e}", path.display());
     }
+}
+
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staged = path.with_extension(format!("conf.{}.{nonce}.tmp", std::process::id()));
+    // A saved pin can contain a private playlist's title and identifier.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)?;
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&staged, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result
 }
 
 /// The saved service filter; All when none is saved or the value is unknown.
