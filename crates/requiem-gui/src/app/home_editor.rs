@@ -851,7 +851,8 @@ impl Inner {
         let mut cancelled = false;
         let mut to = from;
         // A loop of its own, as a button tracks its press. Nothing is borrowed across it: a
-        // render may come in while it waits, and is held until the drag ends.
+        // render may come in while it waits, even before the row lifts.
+        self.dragging.set(true);
         loop {
             let mask = NSEventMask::LeftMouseDragged
                 | NSEventMask::LeftMouseUp
@@ -886,7 +887,6 @@ impl Inner {
                     continue;
                 }
                 dragging = true;
-                self.dragging.set(true);
                 self.lift(row, true);
                 NSCursor::closedHandCursor().push();
                 NSEvent::startPeriodicEventsAfterDelay_withPeriod(TICK, TICK);
@@ -899,15 +899,27 @@ impl Inner {
                 self.layout(Some((from, to)), true);
             }
         }
+        self.dragging.set(false);
+        let pending = self.pending.take();
         if !dragging {
-            self.select(Some(key));
-            window.makeFirstResponder(Some(&self.list));
+            if let Some((rows, can_reset)) = pending {
+                self.set(&rows, can_reset);
+            }
+            if self.index_of(row).is_some() {
+                self.select(Some(key));
+                window.makeFirstResponder(Some(&self.list));
+            }
             return;
         }
         NSEvent::stopPeriodicEvents();
         NSCursor::pop_class();
-        self.dragging.set(false);
-        if cancelled {
+        let order_changed = pending.as_ref().is_some_and(|(rows, _)| {
+            !rows
+                .iter()
+                .map(|r| &r.key)
+                .eq(self.rows.borrow().iter().map(|p| &p.row.key))
+        });
+        if cancelled || order_changed {
             to = from;
         }
         {
@@ -920,7 +932,6 @@ impl Inner {
         }
         self.layout(None, true);
         self.lift(row, false);
-        let pending = self.pending.take();
         if to != from {
             // Its answer lists the rows anew, which supersedes any that came during the drag.
             (self.on_intent)(Intent::MoveShelf { key, to });

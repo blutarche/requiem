@@ -31,18 +31,40 @@ fn main() {}
 mod mac {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2::{ClassType, MainThreadOnly, Message, msg_send};
+    use objc2::{ClassType, MainThreadOnly, Message, define_class, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSButton, NSEvent, NSEventModifierFlags, NSEventType,
-        NSScreen, NSView, NSWindow, NSWindowStyleMask,
+        NSApplication, NSBackingStoreType, NSButton, NSEvent, NSEventMask, NSEventModifierFlags,
+        NSEventType, NSScreen, NSView, NSWindow, NSWindowStyleMask,
     };
-    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize, NSString};
     use requiem_core::{Collection, CollectionId, CollectionKind, Item, ProviderId, Shelf};
     use requiem_gui::app::home_editor::{HomeEditor, LIST_TOP, PITCH};
     use requiem_gui::app::shelves::{RowViews, Shelves};
     use requiem_gui::vm::{EditorRow, Intent, ShelfKey};
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    thread_local! {
+        static BEFORE_TRACKED_EVENT: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    define_class!(
+        // SAFETY: NSWindow imposes no extra subclass requirements.
+        #[unsafe(super(NSWindow, objc2_app_kit::NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        struct EditorTestWindow;
+
+        impl EditorTestWindow {
+            #[unsafe(method_id(nextEventMatchingMask:))]
+            fn next_event(&self, mask: NSEventMask) -> Option<Retained<NSEvent>> {
+                if let Some(before) = BEFORE_TRACKED_EVENT.take() {
+                    before();
+                }
+                // SAFETY: forwards the same selector and mask to NSWindow.
+                unsafe { msg_send![super(self), nextEventMatchingMask: mask] }
+            }
+        }
+    );
 
     pub fn appearance_changes_repaint_existing_layers(mtm: MainThreadMarker) {
         use requiem_gui::app::{appearance, theme};
@@ -405,18 +427,20 @@ mod mac {
     pub fn a_mouse_drags_a_row_of_the_home_editor(mtm: MainThreadMarker) {
         let sent: Rc<RefCell<Vec<Intent>>> = Rc::default();
         let log = sent.clone();
-        let editor = HomeEditor::new(mtm, window_frame(mtm), move |i| log.borrow_mut().push(i));
+        let editor = Rc::new(HomeEditor::new(mtm, window_frame(mtm), move |i| {
+            log.borrow_mut().push(i)
+        }));
         // SAFETY: a window released only when the test drops it.
         let window = unsafe {
-            let w = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                window_frame(mtm),
-                NSWindowStyleMask::Borderless,
-                NSBackingStoreType::Buffered,
-                false,
-            );
+            let w: Retained<EditorTestWindow> = msg_send![
+                EditorTestWindow::alloc(mtm),
+                initWithContentRect: window_frame(mtm),
+                styleMask: NSWindowStyleMask::Borderless,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ];
             w.setReleasedWhenClosed(false);
-            w
+            Retained::into_super(w)
         };
         window.setContentView(Some(&editor.view));
         let rows: Vec<EditorRow> = ["A", "B", "C", "D"]
@@ -573,6 +597,12 @@ mod mac {
         assert_eq!(take(), vec![Intent::CustomizeHome(false)]);
         assert!(!press_ax("Reset"));
         assert!(take().is_empty());
+
+        let refreshed = editor.clone();
+        BEFORE_TRACKED_EVENT.set(Some(Box::new(move || refreshed.set(&rows, false))));
+        press(&editor.row_views()[0], &window, &[(0.0, down), (0.0, down)]);
+        assert!(take().is_empty(), "a refresh invalidated the drag");
+        assert_eq!(editor.order(), order(&["A", "B", "C", "D"]));
         println!("home editor: a mouse drag moves a shelf, and Esc puts it back");
         window.close();
     }
