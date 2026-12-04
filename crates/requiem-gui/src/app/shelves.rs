@@ -43,8 +43,6 @@ const COVER_RADIUS: CGFloat = 8.0;
 const SHELF_TITLE_H: CGFloat = 24.0;
 const SHELF_TITLE_GAP: CGFloat = 10.0;
 const SHELF_GAP: CGFloat = 28.0;
-/// Between the last shelf and the footer, and under the footer.
-const FOOTER_GAP: CGFloat = 32.0;
 const GRID_COL_W: CGFloat = 300.0;
 const GRID_ROWS: usize = 4;
 const GRID_ROW_H: CGFloat = 56.0;
@@ -1329,8 +1327,6 @@ pub struct Shelves {
     doc: Retained<NSView>,
     rows: RefCell<Vec<ShelfRow>>,
     lead: RefCell<Option<Lead>>,
-    /// What sits under the last shelf, while there is one.
-    footer: RefCell<Option<Lead>>,
     /// The card selected with the keyboard: its row's place in `rows`, and its item's index.
     selected: Cell<Option<(usize, usize)>>,
     watcher: Retained<ScrollWatcher>,
@@ -1377,7 +1373,6 @@ impl Shelves {
             doc,
             rows: RefCell::new(Vec::new()),
             lead: RefCell::new(None),
-            footer: RefCell::new(None),
             selected: Cell::new(None),
             watcher,
         }
@@ -1399,17 +1394,6 @@ impl Shelves {
         if let Some(old) = old
             && Some(Retained::as_ptr(&old.view)) != kept
         {
-            old.view.removeFromSuperview();
-        }
-    }
-
-    /// Puts `view`, `height` high and as wide as the page, `FOOTER_GAP` below the last shelf,
-    /// while there are shelves; it lays out at the next `set_shelves`.
-    pub fn set_footer(&self, view: Option<(Retained<NSView>, CGFloat)>) {
-        let old = self
-            .footer
-            .replace(view.map(|(view, height)| Lead { view, height }));
-        if let Some(old) = old {
             old.view.removeFromSuperview();
         }
     }
@@ -1494,22 +1478,7 @@ impl Shelves {
             y = row.bottom + SHELF_GAP;
             rows.push(row);
         }
-        let mut height = (y - SHELF_GAP + TOP_PAD).max(0.0);
-        if let Some(footer) = &*self.footer.borrow() {
-            if rows.is_empty() {
-                footer.view.removeFromSuperview();
-            } else {
-                let top = y - SHELF_GAP + FOOTER_GAP;
-                footer.view.setFrame(rect(0.0, top, width, footer.height));
-                footer.view.setAutoresizingMask(FLEX_W);
-                let doc: &NSView = &self.doc;
-                // SAFETY: a superview holds its subviews, so it is alive while the footer is in it.
-                if unsafe { footer.view.superview() }.as_deref() != Some(doc) {
-                    self.doc.addSubview(&footer.view);
-                }
-                height = top + footer.height + FOOTER_GAP;
-            }
-        }
+        let height = (y - SHELF_GAP + TOP_PAD).max(0.0);
         if self.doc.frame().size != NSSize::new(width, height) {
             self.doc.setFrameSize(NSSize::new(width, height));
         }
@@ -1537,7 +1506,6 @@ impl Shelves {
             let views: [&NSView; 4] = [&row.title, &row.back, &row.forward, &row.scroll];
             order.extend(views.map(objc2::Message::retain));
         }
-        order.extend(self.footer.borrow().as_ref().map(|f| f.view.clone()));
         widgets::restack(&self.doc, &order);
         *self.rows.borrow_mut() = rows;
         for row in self.rows.borrow().iter() {

@@ -611,8 +611,6 @@ pub struct Shelves {
     pub root: gtk::ScrolledWindow,
     content: gtk::Box,
     lead: RefCell<Option<gtk::Widget>>,
-    /// After the shelves, as Home's Customize Home button.
-    tail: RefCell<Option<gtk::Widget>>,
     sections: Rc<RefCell<Vec<Section>>>,
     shelves: RefCell<Vec<Shelf>>,
     surface: Surface,
@@ -654,7 +652,6 @@ impl Shelves {
             root,
             content,
             lead: RefCell::new(None),
-            tail: RefCell::new(None),
             sections,
             shelves: RefCell::new(Vec::new()),
             surface,
@@ -670,17 +667,6 @@ impl Shelves {
         if let Some(l) = lead {
             self.content.prepend(&l);
             *self.lead.borrow_mut() = Some(l);
-        }
-    }
-
-    /// Puts `tail` after the shelves, or takes it away.
-    pub fn set_tail(&self, tail: Option<gtk::Widget>) {
-        if let Some(old) = self.tail.borrow_mut().take() {
-            self.content.remove(&old);
-        }
-        if let Some(t) = tail {
-            self.content.append(&t);
-            *self.tail.borrow_mut() = Some(t);
         }
     }
 
@@ -737,7 +723,7 @@ impl Shelves {
         for s in old.into_iter().flatten() {
             self.content.remove(&s.root);
         }
-        // In order, after the lead and before the tail.
+        // In order, after the lead.
         let mut after: Option<gtk::Widget> = self.lead.borrow().clone();
         for s in &sections {
             if s.root.parent().is_some() {
@@ -746,9 +732,6 @@ impl Shelves {
                 self.content.insert_child_after(&s.root, after.as_ref());
             }
             after = Some(s.root.clone().upcast());
-        }
-        if let Some(tail) = &*self.tail.borrow() {
-            self.content.reorder_child_after(tail, after.as_ref());
         }
         // Near until placed, so a shelf moved into view does not wait for a scroll to fill;
         // the pass after layout lets go of those that ended up far.

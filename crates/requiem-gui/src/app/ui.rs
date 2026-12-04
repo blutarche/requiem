@@ -128,8 +128,7 @@ const BACK_H: CGFloat = 28.0;
 /// The room under an artist's songs for their Show all button.
 const SONGS_MORE_H: CGFloat = BACK_H + 12.0;
 const BUTTON_H: CGFloat = 36.0;
-/// Home's Customize Home button, under the last shelf.
-const HOME_FOOTER_H: CGFloat = 32.0;
+const HOME_CUSTOMIZE_H: CGFloat = 32.0;
 const SIGN_IN_W: CGFloat = 560.0;
 const SIGN_IN_H: CGFloat = 280.0;
 const HOW_TO_COPY: &str = "https://github.com/blutarche/requiem#sign-in-with-your-browser-session";
@@ -574,21 +573,21 @@ impl Ui {
             target,
             sel!(homeAction:),
         );
-        let footer = widgets::view(
+        let customize_row = widgets::view(
             mtm,
-            rect(0.0, 0.0, mw, HOME_FOOTER_H),
+            rect(0.0, 0.0, mw, HOME_CUSTOMIZE_H),
             widgets::Mask::empty(),
         );
-        let customize = HoverButton::plain(mtm, rect(0.0, 0.0, 0.0, HOME_FOOTER_H));
+        let customize = HoverButton::plain(mtm, rect(0.0, 0.0, 0.0, HOME_CUSTOMIZE_H));
         let customize_w = customize.set_label_image(
             "Customize Home",
             Icon::SlidersHorizontal.image(LABEL_ICON).as_deref(),
         );
         // The label lines up with the shelves' titles; the hover fill reaches past it.
-        customize.setFrame(rect(PAD - 12.0, 0.0, customize_w, HOME_FOOTER_H));
+        customize.setFrame(rect(PAD - 12.0, 0.0, customize_w, HOME_CUSTOMIZE_H));
         customize.set_action(target, sel!(customizeHome:));
-        footer.addSubview(&customize);
-        shelves.set_footer(Some((footer, HOME_FOOTER_H)));
+        customize_row.addSubview(&customize);
+        shelves.set_lead(Some((customize_row, HOME_CUSTOMIZE_H)));
         let home_editor = HomeEditor::new(mtm, shelves.view.frame(), |intent| {
             with(|ui| ui.change_home([intent]));
         });

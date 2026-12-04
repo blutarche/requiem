@@ -234,9 +234,8 @@ impl Ui {
         let home_state = EmptyState::new();
         let customize = icons::button(Some(Icon::Sliders), "Customize Home", &["quiet"]);
         customize.set_halign(gtk::Align::Start);
-        // The icon lines up with the shelves' titles; the gap above is the shelves' own.
+        // The icon lines up with the shelves' titles.
         customize.set_margin_start(PAD - 8);
-        customize.set_margin_top(4);
         customize.set_focus_on_click(false);
         if let Some(b) = customize.child().and_downcast::<gtk::Box>() {
             b.set_halign(gtk::Align::Start);
@@ -244,7 +243,7 @@ impl Ui {
         customize.connect_clicked(|_| {
             with(|ui| ui.customize_home(true));
         });
-        shelves.set_tail(Some(customize.upcast()));
+        shelves.set_lead(Some(customize.upcast()));
         let editor = Editor::new();
         let home_stack = stack();
         home_stack.add_named(&shelves.root, Some("shelves"));
@@ -909,7 +908,7 @@ impl Ui {
     /// demo.
     fn arrange(&self, intent: Intent) {
         if self.view.get() == AppView::Home && !self.vm.borrow().ui().home_editing() {
-            // Closing a shelf popover can otherwise focus the footer and scroll to it.
+            // Closing a shelf popover can otherwise focus Customize Home and scroll to it.
             self.shelves.root.grab_focus();
         }
         self.run(intent);
