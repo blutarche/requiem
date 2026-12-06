@@ -1,11 +1,9 @@
 //! What the window keeps between launches: `key=value` lines in
 //! `$XDG_CONFIG_HOME/requiem/window.conf` (`~/.config` without it).
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::vm::{Appearance, HomeLayout, LibrarySort, ServiceFilter};
 
@@ -62,28 +60,8 @@ fn set(key: &str, value: &str) {
 }
 
 fn write(path: &Path, text: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let staged = path.with_extension(format!("conf.{}.{nonce}.tmp", std::process::id()));
     // A saved pin can contain a private playlist's title and identifier.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&staged)?;
-    let result = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&staged, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&staged);
-    }
-    result
+    requiem_core::replace_private(path, text.as_bytes())
 }
 
 /// The saved service filter; All when none is saved or the value is unknown.

@@ -1,8 +1,7 @@
 //! Remembers the queue, the track Play resumes and the volume across restarts.
 
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -122,27 +121,9 @@ fn save(path: &Path, state: &PersistState) -> io::Result<()> {
     write_atomic(path, &json)
 }
 
-/// Replaces `path` with `bytes` whole, creating its directory private if missing.
+/// Replaces `path` with `bytes` whole. The file is mode `0600`; a missing parent is `0700`.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("state path has no parent"))?;
-    if !dir.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let result = fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    requiem_core::replace_private(path, bytes)
 }
 
 /// Starts the writer thread. It skips states equal to the last one written, which `loaded`
@@ -383,6 +364,20 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["state.json"]);
+    }
+
+    #[test]
+    fn save_keeps_the_queue_file_owner_only_in_a_shared_directory() {
+        let dir = TempDir::new();
+        let parent = dir.0.join("loose");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("state.json");
+        save(&path, &state(&["a"], Some(0), 1)).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "File::create would leave this {mode:#o}");
+        let parent_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
     }
 
     #[test]

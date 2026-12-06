@@ -1,5 +1,6 @@
-//! Domain types, provider and engine traits, and the session actor.
+//! Domain types, provider and engine traits, the session actor, and the files a user keeps.
 
+mod files;
 mod session;
 mod types;
 
@@ -9,6 +10,7 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 
+pub use files::replace_private;
 pub use session::{
     PagePart, PagesSink, PersistSink, PersistState, SavedCollection, SavedPages, Session,
     SessionConfig,
