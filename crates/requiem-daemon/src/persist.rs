@@ -1,8 +1,7 @@
 //! Remembers the queue, the track Play resumes and the volume across restarts.
 
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -122,27 +121,19 @@ fn save(path: &Path, state: &PersistState) -> io::Result<()> {
     write_atomic(path, &json)
 }
 
-/// Replaces `path` with `bytes` whole, creating its directory private if missing.
+/// Replaces `path` with `bytes` whole. The file is mode `0600`; a missing parent is `0700`.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("state path has no parent"))?;
-    if !dir.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+    requiem_core::replace_private(path, bytes)
+}
+
+/// Narrows a kept file that an earlier version wrote readable by others to `0600`. The
+/// writers skip a state equal to the loaded one, so they would never replace it.
+pub(crate) fn make_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::metadata(path) else { return };
+    if meta.permissions().mode() & 0o077 != 0 {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let result = fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 /// Starts the writer thread. It skips states equal to the last one written, which `loaded`
@@ -160,6 +151,7 @@ fn spawn_writer_with(
     quiet: Duration,
     max_delay: Duration,
 ) -> (Sender<PersistState>, JoinHandle<()>) {
+    make_private(&path);
     spawn_saver("requiemd-persist", loaded, quiet, max_delay, move |s| {
         save(&path, s)
     })
@@ -257,6 +249,23 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Sets the process umask until dropped, so a write that relies on it is caught.
+    struct Umask(libc::mode_t);
+
+    impl Umask {
+        fn set(mask: libc::mode_t) -> Self {
+            // SAFETY: umask only swaps the process-wide file creation mask.
+            Self(unsafe { libc::umask(mask) })
+        }
+    }
+
+    impl Drop for Umask {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            unsafe { libc::umask(self.0) };
         }
     }
 
@@ -386,6 +395,21 @@ mod tests {
     }
 
     #[test]
+    fn save_keeps_the_queue_file_owner_only_in_a_shared_directory() {
+        let dir = TempDir::new();
+        let parent = dir.0.join("loose");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = parent.join("state.json");
+        let _umask = Umask::set(0);
+        save(&path, &state(&["a"], Some(0), 1)).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "File::create would leave this {mode:#o}");
+        let parent_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
+    }
+
+    #[test]
     fn save_creates_the_parent_dir_private() {
         let dir = TempDir::new();
         let path = dir.0.join("sub/requiem/state.json");
@@ -414,6 +438,20 @@ mod tests {
         );
         assert_eq!(default_path(None, p("/xdg"), true), None);
         assert_eq!(default_path(p("rel"), None, false), None);
+    }
+
+    #[test]
+    fn a_kept_file_from_an_earlier_version_is_narrowed_to_owner_only() {
+        let dir = TempDir::new();
+        let loaded = state(&["a"], Some(0), 50);
+        save(&dir.file(), &loaded).unwrap();
+        fs::set_permissions(dir.file(), fs::Permissions::from_mode(0o644)).unwrap();
+        let (tx, handle) = spawn_writer(dir.file(), Some(loaded.clone()));
+        tx.send(loaded).unwrap();
+        drop(tx);
+        handle.join().unwrap();
+        let mode = fs::metadata(dir.file()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

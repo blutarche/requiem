@@ -178,6 +178,8 @@ fn collections_json(collections: &[SavedCollection], budget: usize) -> std::io::
 /// the sink is dropped.
 pub fn spawn_writer(path: PathBuf, loaded: SavedPages) -> (PagesSink, [JoinHandle<()>; 2]) {
     let collections = collections_path(&path);
+    persist::make_private(&path);
+    persist::make_private(&collections);
     let (pages_tx, pages_writer) = persist::spawn_saver(
         "requiemd-pages",
         Some(Pages {
@@ -410,6 +412,25 @@ mod tests {
         let parsed: CollectionsIn = serde_json::from_slice(&json).unwrap();
         let ids: Vec<String> = parsed.collections.into_iter().map(|c| c.id.id).collect();
         assert_eq!(ids, ["mid", "new"]);
+    }
+
+    #[test]
+    fn saved_pages_from_an_earlier_version_are_narrowed_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let files = [dir.file(), collections_path(&dir.file())];
+        for f in &files {
+            fs::write(f, b"{}").unwrap();
+            fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let (sink, writers) = spawn_writer(dir.file(), SavedPages::default());
+        drop(sink);
+        for w in writers {
+            w.join().unwrap();
+        }
+        for f in &files {
+            assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     fn start(provider: Arc<FakeProvider>, dir: &TempDir) -> (Session, [JoinHandle<()>; 2]) {
