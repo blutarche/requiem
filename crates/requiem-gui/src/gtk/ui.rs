@@ -2910,6 +2910,33 @@ mod tests {
             "the bar moves with playback again"
         );
 
+        // The playing marker moves between rows that stay on screen.
+        let songs = super::super::songs::Songs::new(super::super::songs::Kind::Collection);
+        let win = gtk::Window::new();
+        win.set_default_size(600, 400);
+        win.set_child(Some(&songs.root));
+        win.present();
+        let rows: Vec<crate::view::RowText> = (0..5)
+            .map(|i| crate::view::RowText {
+                title: format!("Song {i}"),
+                artists: "A".into(),
+                album: "B".into(),
+                duration: "1:00".into(),
+                artwork: None,
+                badge: None,
+            })
+            .collect();
+        songs.set_rows(rows, [2]);
+        assert!(pump_until(Duration::from_secs(3), || songs.marked_rows() == [2]));
+        songs.set_current(vec![1]);
+        pump(Duration::from_millis(200));
+        assert_eq!(
+            songs.marked_rows(),
+            [1],
+            "the marker leaves the row that played"
+        );
+        win.close();
+
         eprintln!(
             "GTK editor test ran: {n} rows, order {:?}",
             ui.shelves.titles()

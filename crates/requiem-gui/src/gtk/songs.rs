@@ -86,9 +86,39 @@ struct State {
     /// The row whose "+" shows its check.
     added: Cell<Option<usize>>,
     added_serial: Cell<u64>,
+    /// Every row widget the list made. GTK 4.12 and later keep a row's binding when its
+    /// item is reported changed, so a change of the state rows show binds them again here.
+    items: RefCell<Vec<glib::WeakRef<gtk::ListItem>>>,
 }
 
 impl State {
+    /// Binds every row on screen again, for a change of the state rows show.
+    fn rebind(&self) {
+        self.rebind_where(|_| true);
+    }
+
+    /// Binds the rows on screen that `wanted` picks again.
+    fn rebind_where(&self, wanted: impl Fn(usize) -> bool) {
+        self.items.borrow_mut().retain(|w| w.upgrade().is_some());
+        let items: Vec<gtk::ListItem> = self
+            .items
+            .borrow()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for item in items {
+            if let (Some(parts), Some(obj)) = (
+                attached::<Parts>(&item, "parts"),
+                item.item().and_downcast::<glib::BoxedAnyObject>(),
+            ) {
+                let row = obj.borrow::<Row>();
+                if wanted(row.index) {
+                    bind(parts, &row, self);
+                }
+            }
+        }
+    }
+
     /// The queue's current row, which the rows before it have played.
     fn queue_current(&self) -> Option<usize> {
         match self.kind {
@@ -119,6 +149,7 @@ impl Songs {
             enabled: Cell::new(true),
             added: Cell::new(None),
             added_serial: Cell::new(0),
+            items: RefCell::new(Vec::new()),
         });
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = gtk::SingleSelection::new(Some(store.clone()));
@@ -133,6 +164,7 @@ impl Songs {
             let parts = row_parts(&s);
             item.set_child(Some(&parts.columns));
             attach(item, "parts", parts);
+            s.items.borrow_mut().push(item.downgrade());
         });
         let s = state.clone();
         factory.connect_bind(move |_, item| {
@@ -217,12 +249,15 @@ impl Songs {
         let new = current.first().copied();
         let was = self.state.current.replace(current.clone());
         let old = was.first().copied();
-        let n = self.store.n_items();
-        for row in was.iter().chain(&current).copied() {
-            if was.contains(&row) != current.contains(&row) && (row as u32) < n {
-                self.store.items_changed(row as u32, 1, 1);
-            }
-        }
+        // The queue's rows between the old current row and the new one change from played
+        // to not, or back.
+        let (lo, hi) = match (self.state.kind, old, new) {
+            (Kind::Queue, Some(a), Some(b)) => (a.min(b), a.max(b)),
+            (Kind::Queue, Some(c), None) | (Kind::Queue, None, Some(c)) => (0, c),
+            _ => (1, 0),
+        };
+        self.state
+            .rebind_where(|i| was.contains(&i) != current.contains(&i) || (lo..=hi).contains(&i));
         if self.state.kind != Kind::Queue
             && let Some(to) = follow_target(
                 self.selected_row(),
@@ -246,6 +281,28 @@ impl Songs {
         self.store.n_items() as usize
     }
 
+    /// The rows whose widgets on screen carry the playing marker.
+    #[cfg(test)]
+    pub fn marked_rows(&self) -> Vec<usize> {
+        fn walk(w: &gtk::Widget, out: &mut Vec<usize>) {
+            if w.has_css_class("song")
+                && w.has_css_class("current")
+                && let Some(i) = attached::<Cell<usize>>(w, "index")
+            {
+                out.push(i.get());
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                walk(&child, out);
+                c = child.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.list.upcast_ref(), &mut out);
+        out.sort_unstable();
+        out
+    }
+
     /// Shows or hides the Album column. Without it, as on an album's page, rows are numbered
     /// in place of their covers.
     pub fn set_album(&self, shown: bool) {
@@ -266,10 +323,7 @@ impl Songs {
 
     /// Binds every row again, for a change of state the rows show.
     fn refresh(&self) {
-        let n = self.store.n_items();
-        if n > 0 {
-            self.store.items_changed(0, n, n);
-        }
+        self.state.rebind();
     }
 
     pub fn selected_row(&self) -> Option<usize> {
@@ -343,25 +397,16 @@ impl Songs {
         let serial = self.state.added_serial.get() + 1;
         self.state.added_serial.set(serial);
         self.state.added.set(Some(i));
-        self.refresh_row(i);
+        self.state.rebind_where(|r| r == i);
         let state = Rc::downgrade(&self.state);
-        let store = self.store.downgrade();
         glib::timeout_add_local_once(ADDED_FOR, move || {
-            if let (Some(s), Some(store)) = (state.upgrade(), store.upgrade())
+            if let Some(s) = state.upgrade()
                 && s.added_serial.get() == serial
             {
                 s.added.set(None);
-                if (i as u32) < store.n_items() {
-                    store.items_changed(i as u32, 1, 1);
-                }
+                s.rebind_where(|r| r == i);
             }
         });
-    }
-
-    fn refresh_row(&self, i: usize) {
-        if (i as u32) < self.store.n_items() {
-            self.store.items_changed(i as u32, 1, 1);
-        }
     }
 
     /// The height that shows `rows` rows under the header, with nothing to scroll.
