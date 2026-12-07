@@ -187,7 +187,72 @@ pub struct Bar {
     /// Set while the code moves a slider, so its handler does not send it back.
     setting: Rc<Cell<bool>>,
     playing: Cell<Option<bool>>,
-    dragging: Rc<Cell<bool>>,
+    /// The press or touch dragging the seek bar, if any.
+    held: Held,
+}
+
+type Held = Rc<RefCell<Option<Hold<gtk::gdk::EventSequence>>>>;
+
+/// What holds the seek bar: the primary button, or one touch.
+#[derive(Debug, PartialEq)]
+enum Hold<S> {
+    Mouse,
+    Touch(S),
+}
+
+#[derive(Debug)]
+enum Input<S> {
+    Press(u32),
+    Release(u32),
+    TouchBegin(S),
+    TouchEnd(S),
+    /// The press ended without a release: a broken grab or a window that lost focus.
+    Lost,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// The scale handles the event as usual.
+    Pass,
+    /// The scale never sees it: other buttons, and a second finger or button mid-drag.
+    Swallow,
+    /// The drag ends; the seek lands at the bar's value.
+    Land,
+}
+
+/// Moves the seek bar's hold for one input. Only the primary button or the first touch
+/// drags; anything else on the bar is swallowed so it cannot end that drag early.
+fn pointer_step<S: PartialEq>(held: &mut Option<Hold<S>>, input: Input<S>) -> Step {
+    match input {
+        Input::TouchBegin(_) if held.is_some() => Step::Swallow,
+        Input::Press(1) if matches!(held, Some(Hold::Touch(_))) => Step::Swallow,
+        // A second press while the mouse holds the bar means its release was lost: start over.
+        Input::Press(1) => {
+            *held = Some(Hold::Mouse);
+            Step::Pass
+        }
+        Input::TouchBegin(s) => {
+            *held = Some(Hold::Touch(s));
+            Step::Pass
+        }
+        Input::Release(1) if *held == Some(Hold::Mouse) => {
+            *held = None;
+            Step::Land
+        }
+        Input::TouchEnd(ref s) if matches!(held, Some(Hold::Touch(t)) if t == s) => {
+            *held = None;
+            Step::Land
+        }
+        Input::Press(_) | Input::Release(_) | Input::TouchEnd(_) => {
+            if held.is_some() || !matches!(input, Input::Release(1)) {
+                Step::Swallow
+            } else {
+                Step::Pass
+            }
+        }
+        Input::Lost if held.take().is_some() => Step::Land,
+        Input::Lost => Step::Pass,
+    }
 }
 
 impl Bar {
@@ -322,11 +387,11 @@ impl Bar {
         root.append(&right);
 
         let setting = Rc::new(Cell::new(false));
-        let dragging = Rc::new(Cell::new(false));
+        let held: Held = Rc::new(RefCell::new(None));
         let s = setting.clone();
-        let d = dragging.clone();
+        let h = held.clone();
         seek.connect_change_value(move |_, _, value| {
-            if !s.get() && d.get() {
+            if !s.get() && h.borrow().is_some() {
                 ui::with(|ui| ui.preview_seek(value.clamp(0.0, 1.0)));
             }
             glib::Propagation::Proceed
@@ -341,24 +406,34 @@ impl Bar {
         // scale claims the drag, which cancels any other gesture on it mid-press.
         let pointer = gtk::EventControllerLegacy::new();
         pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let d = dragging.clone();
+        let h = held.clone();
         let sk = seek.downgrade();
         pointer.connect_event(move |_, ev| {
-            match ev.event_type() {
-                gtk::gdk::EventType::ButtonPress | gtk::gdk::EventType::TouchBegin => d.set(true),
-                gtk::gdk::EventType::ButtonRelease
-                | gtk::gdk::EventType::TouchEnd
-                | gtk::gdk::EventType::TouchCancel => {
-                    if d.replace(false)
-                        && let Some(sk) = sk.upgrade()
-                    {
-                        let v = sk.value();
-                        ui::with(|ui| ui.seek_fraction(v));
-                    }
-                }
-                _ => {}
+            use gtk::gdk::EventType as E;
+            let button = || {
+                ev.downcast_ref::<gtk::gdk::ButtonEvent>()
+                    .map_or(0, |b| b.button())
+            };
+            let input = match ev.event_type() {
+                E::ButtonPress => Input::Press(button()),
+                E::ButtonRelease => Input::Release(button()),
+                E::TouchBegin => Input::TouchBegin(ev.event_sequence()),
+                E::TouchEnd | E::TouchCancel => Input::TouchEnd(ev.event_sequence()),
+                E::GrabBroken => Input::Lost,
+                _ => return glib::Propagation::Proceed,
+            };
+            let step = pointer_step(&mut h.borrow_mut(), input);
+            if step == Step::Land
+                && let Some(sk) = sk.upgrade()
+            {
+                let v = sk.value();
+                ui::with(|ui| ui.seek_fraction(v));
             }
-            glib::Propagation::Proceed
+            if step == Step::Swallow {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
         });
         seek.add_controller(pointer);
         let s = setting.clone();
@@ -385,7 +460,7 @@ impl Bar {
             volume,
             setting,
             playing: Cell::new(None),
-            dragging,
+            held,
         }
     }
 
@@ -412,8 +487,17 @@ impl Bar {
     }
 
     pub fn set_elapsed(&self, text: &str) {
-        if !self.dragging.get() {
+        if self.held.borrow().is_none() {
             theme::set_text(&self.elapsed, text);
+        }
+    }
+
+    /// Lands a seek-bar drag whose release will not come, as when the window loses focus
+    /// mid-drag; without it the bar would stop following playback.
+    pub fn end_drag(&self) {
+        if pointer_step(&mut self.held.borrow_mut(), Input::Lost) == Step::Land {
+            let v = self.seek.value();
+            ui::with(|ui| ui.seek_fraction(v));
         }
     }
 
@@ -422,7 +506,7 @@ impl Bar {
     }
 
     pub fn set_progress(&self, f: f64) {
-        if self.dragging.get() {
+        if self.held.borrow().is_some() {
             return;
         }
         // Moves under half a pixel are not worth a redraw; before layout every move counts.
@@ -1908,5 +1992,62 @@ impl BannerView {
         }
         self.action.set_visible(b.action.is_some());
         self.root.set_visible(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_primary_button_drags_and_lands_on_its_own_release() {
+        let mut h: Option<Hold<u8>> = None;
+        assert_eq!(pointer_step(&mut h, Input::Press(1)), Step::Pass);
+        assert_eq!(h, Some(Hold::Mouse));
+        assert_eq!(pointer_step(&mut h, Input::Press(3)), Step::Swallow);
+        assert_eq!(pointer_step(&mut h, Input::Release(3)), Step::Swallow);
+        assert_eq!(h, Some(Hold::Mouse), "another button leaves the drag going");
+        assert_eq!(pointer_step(&mut h, Input::Release(1)), Step::Land);
+        assert_eq!(h, None);
+        assert_eq!(pointer_step(&mut h, Input::Release(1)), Step::Pass);
+    }
+
+    #[test]
+    fn other_buttons_never_start_a_drag() {
+        let mut h: Option<Hold<u8>> = None;
+        assert_eq!(pointer_step(&mut h, Input::Press(2)), Step::Swallow);
+        assert_eq!(pointer_step(&mut h, Input::Release(2)), Step::Swallow);
+        assert_eq!(h, None);
+    }
+
+    #[test]
+    fn only_the_first_touch_drags() {
+        let mut h = None;
+        assert_eq!(pointer_step(&mut h, Input::TouchBegin(7)), Step::Pass);
+        assert_eq!(pointer_step(&mut h, Input::TouchBegin(8)), Step::Swallow);
+        assert_eq!(pointer_step(&mut h, Input::TouchEnd(8)), Step::Swallow);
+        assert_eq!(pointer_step(&mut h, Input::Press(1)), Step::Swallow);
+        assert_eq!(h, Some(Hold::Touch(7)));
+        assert_eq!(pointer_step(&mut h, Input::TouchEnd(7)), Step::Land);
+        assert_eq!(h, None);
+    }
+
+    #[test]
+    fn a_lost_press_lands_once_and_frees_the_bar() {
+        let mut h: Option<Hold<u8>> = None;
+        assert_eq!(pointer_step(&mut h, Input::Lost), Step::Pass);
+        pointer_step(&mut h, Input::Press(1));
+        assert_eq!(pointer_step(&mut h, Input::Lost), Step::Land);
+        assert_eq!(h, None);
+        assert_eq!(pointer_step(&mut h, Input::Release(1)), Step::Pass);
+    }
+
+    #[test]
+    fn a_new_click_frees_a_bar_whose_release_was_lost() {
+        let mut h: Option<Hold<u8>> = None;
+        pointer_step(&mut h, Input::Press(1));
+        assert_eq!(pointer_step(&mut h, Input::Press(1)), Step::Pass);
+        assert_eq!(pointer_step(&mut h, Input::Release(1)), Step::Land);
+        assert_eq!(h, None);
     }
 }

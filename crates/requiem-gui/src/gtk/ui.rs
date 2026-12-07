@@ -515,6 +515,12 @@ impl Ui {
     }
 
     fn hook_window(&self) {
+        // A seek-bar drag gets no release once another window takes the pointer.
+        self.window.connect_is_active_notify(|w| {
+            if !w.is_active() {
+                with(|ui| ui.bar.end_drag());
+            }
+        });
         // Focus that lands anywhere takes the keyboard from the All view.
         self.window.connect_focus_widget_notify(|w| {
             if GtkWindowExt::focus(w).is_some() {
