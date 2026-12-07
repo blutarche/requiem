@@ -336,7 +336,7 @@ impl Player {
             if !self.started {
                 self.in_rate = rate;
                 self.build_resampler()?;
-                self.new_ring()?;
+                self.new_ring(false)?;
                 self.base_time = 0.0;
                 self.started = true;
                 self.checked()?;
@@ -490,7 +490,8 @@ impl Player {
 
     /// Installs a fresh empty ring in the callback and waits until it is active, so that the
     /// position base is read after the previous ring stopped playing.
-    fn new_ring(&mut self) -> R<()> {
+    /// `fade_prev` asks the callback to fade the previous ring out (a seek within this track).
+    fn new_ring(&mut self, fade_prev: bool) -> R<()> {
         let frames = (self.shared.ring_seconds * self.out_rate as f32) as usize;
         self.ring_cap = frames.max(1024) * 2;
         let (prod, cons) = RingBuffer::new(self.ring_cap);
@@ -500,6 +501,7 @@ impl Player {
             id,
             cons,
             eof: self.eof_flag.clone(),
+            fade_prev,
         };
         {
             let mut link = self
@@ -672,7 +674,7 @@ impl Player {
     }
 
     fn seek(&mut self, to: Duration) -> R<()> {
-        self.new_ring()?;
+        self.new_ring(true)?;
         self.pending.clear();
         self.stereo.clear();
         if self.rs.is_none() && self.in_rate != self.out_rate && self.out_rate != 0 {
