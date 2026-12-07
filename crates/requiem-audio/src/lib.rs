@@ -180,6 +180,7 @@ impl AudioEngine {
             id,
             cons,
             eof: Arc::new(AtomicBool::new(true)),
+            fade_prev: false,
         });
         id
     }

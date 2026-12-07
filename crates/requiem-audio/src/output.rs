@@ -26,6 +26,9 @@ pub(crate) struct Feed {
     /// Set by the decode thread after its last push. The callback loads it before counting
     /// ring slots, so every sample pushed before the flag is visible.
     pub eof: Arc<AtomicBool>,
+    /// The feed replaces another of the same track after a seek, so the callback fades the old
+    /// one out instead of cutting it mid-waveform. False for a new track and for silence.
+    pub fade_prev: bool,
 }
 
 // `Handoff` moves feeds across threads through a raw pointer, which does not require `Send`.
@@ -160,6 +163,7 @@ pub(crate) fn new_shared(ring_seconds: f32, debug: bool) -> (Arc<Shared>, Callba
         retire: ret_p,
         cur: None,
         primed: false,
+        fade_in_left: 0,
     };
     (shared, cb)
 }
@@ -173,6 +177,13 @@ pub(crate) struct Callback {
     /// Boxed so adopting and retiring a feed only move a pointer.
     cur: Option<Box<Feed>>,
     primed: bool,
+    /// Frames of the fade-in ramp still to apply after the feed became primed.
+    fade_in_left: usize,
+}
+
+/// Frames in a fade ramp: 5 ms.
+fn fade_frames(rate: u32) -> usize {
+    (rate / 200).max(1) as usize
 }
 
 impl Callback {
@@ -188,12 +199,39 @@ impl Callback {
 
     /// Fills `out` with interleaved stereo f32.
     pub fn render(&mut self, out: &mut [f32]) {
+        let fade = fade_frames(self.shared.rate());
+        let mut out = out;
         if let Some(feed) = self.handoff.take() {
             let id = feed.id;
+            if feed.fade_prev
+                && self.primed
+                && !self.shared.paused.load(Ordering::Relaxed)
+                && let Some(old) = self.cur.as_mut()
+            {
+                let vol = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
+                let want = out.len() & !1;
+                let n = old.cons.slots().min(fade * 2).min(want) & !1;
+                if n > 0
+                    && let Ok(chunk) = old.cons.read_chunk(n)
+                {
+                    let (a, b) = chunk.as_slices();
+                    for (i, (o, s)) in out.iter_mut().zip(a.iter().chain(b.iter())).enumerate() {
+                        *o = *s * vol * (1.0 - (i / 2) as f32 / fade as f32);
+                    }
+                    chunk.commit_all();
+                    // Before the ack below: the decoder reads its position base after the ack
+                    // and must see these frames as played by the old ring.
+                    self.shared
+                        .played
+                        .fetch_add((n / 2) as u64, Ordering::Relaxed);
+                    out = &mut out[n..];
+                }
+            }
             if let Some(old) = self.cur.replace(feed) {
                 self.retire(old);
             }
             self.primed = false;
+            self.fade_in_left = 0;
             self.shared.active_ring.store(id, Ordering::Release);
         }
 
@@ -210,6 +248,7 @@ impl Callback {
         if !self.primed {
             if eof || feed.cons.slots() >= self.shared.prime_samples() {
                 self.primed = true;
+                self.fade_in_left = fade;
             } else {
                 out.fill(0.0);
                 return;
@@ -223,10 +262,18 @@ impl Callback {
             && let Ok(chunk) = feed.cons.read_chunk(n)
         {
             let (a, b) = chunk.as_slices();
-            for (o, s) in out.iter_mut().zip(a.iter().chain(b.iter())) {
-                *o = *s * vol;
+            let ramped = self.fade_in_left.min(n / 2);
+            let done = fade - self.fade_in_left;
+            for (i, (o, s)) in out.iter_mut().zip(a.iter().chain(b.iter())).enumerate() {
+                let frame = i / 2;
+                *o = if frame < ramped {
+                    *s * vol * ((done + frame) as f32 / fade as f32)
+                } else {
+                    *s * vol
+                };
             }
             chunk.commit_all();
+            self.fade_in_left -= ramped;
             self.shared
                 .played
                 .fetch_add((n / 2) as u64, Ordering::Relaxed);
@@ -235,6 +282,7 @@ impl Callback {
         if n < want && !eof {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
             self.primed = false;
+            self.fade_in_left = 0;
         }
     }
 }
@@ -540,6 +588,7 @@ mod tests {
                 id,
                 cons,
                 eof: eof.clone(),
+                fade_prev: false,
             },
             eof,
         )

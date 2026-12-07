@@ -344,6 +344,33 @@ fn seek_right_after_start() {
     assert!(near(*after.last().unwrap(), 6.0, LAST_POSITION_TOLERANCE));
 }
 
+/// A seek must not leave a hard waveform edge: the old audio fades out and the new fades in.
+#[test]
+fn rapid_seeks_leave_no_waveform_clicks() {
+    let mut h = harness(1.0);
+    h.engine.load(1, opus(), false);
+    h.wait_started(1);
+    h.wait_capture_frames(RATE as usize / 2, 5);
+    let before_seeks = h.capture.frames();
+    for secs in [1.0, 3.3, 2.1, 4.4, 1.7] {
+        h.engine.seek(Duration::from_secs_f64(secs));
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    h.wait_ended(1);
+    let l = left(&h.capture.samples());
+    let l = &l[before_seeks..];
+    let (_, last) = active_span(l);
+    // Up to the last audible frame: the cut where the track itself ends is not a seek edge.
+    let l = &l[..last];
+    let peak = l.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let natural = peak * 2.0 * std::f32::consts::PI * 440.0 / RATE as f32;
+    let clicks = l
+        .windows(2)
+        .filter(|w| (w[1] - w[0]).abs() > 2.0 * natural)
+        .count();
+    assert_eq!(clicks, 0, "peak {peak}, natural step {natural}");
+}
+
 #[test]
 fn output_is_parked_until_load() {
     let h = harness(10.0);
