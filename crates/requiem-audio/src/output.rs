@@ -263,11 +263,12 @@ impl Callback {
         {
             let (a, b) = chunk.as_slices();
             let ramped = self.fade_in_left.min(n / 2);
-            let done = fade - self.fade_in_left;
+            // Saturating: an output reopened at a lower rate shrinks `fade` mid-ramp.
+            let done = fade.saturating_sub(self.fade_in_left);
             for (i, (o, s)) in out.iter_mut().zip(a.iter().chain(b.iter())).enumerate() {
                 let frame = i / 2;
                 *o = if frame < ramped {
-                    *s * vol * ((done + frame) as f32 / fade as f32)
+                    *s * vol * ((done + frame) as f32 / fade as f32).min(1.0)
                 } else {
                     *s * vol
                 };
