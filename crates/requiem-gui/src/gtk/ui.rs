@@ -2893,6 +2893,17 @@ mod tests {
             ui.vm.borrow().ui().home_editor().len()
         );
 
+        // A seek-bar move with no press, as a wheel makes, leaves the bar following playback.
+        let moved: bool =
+            (ui.bar.seek).emit_by_name("change-value", &[&gtk::ScrollType::Jump, &0.8f64]);
+        assert!(!moved);
+        ui.bar.set_progress(0.3);
+        assert_eq!(
+            ui.bar.seek.value(),
+            0.3,
+            "the bar moves with playback again"
+        );
+
         eprintln!(
             "GTK editor test ran: {n} rows, order {:?}",
             ui.shelves.titles()
