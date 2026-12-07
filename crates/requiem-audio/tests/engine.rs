@@ -105,6 +105,10 @@ struct Harness {
 }
 
 fn harness(speed: f32) -> Harness {
+    harness_blocks(speed, None)
+}
+
+fn harness_blocks(speed: f32, block_frames: Option<usize>) -> Harness {
     let capture = CaptureBuffer::default();
     let log: Log = Arc::default();
     let l = log.clone();
@@ -116,6 +120,7 @@ fn harness(speed: f32) -> Harness {
                 sample_rate: RATE,
                 speed,
                 sink: capture.clone(),
+                block_frames,
             },
             ring_seconds: 1.0,
         },
@@ -344,17 +349,16 @@ fn seek_right_after_start() {
     assert!(near(*after.last().unwrap(), 6.0, LAST_POSITION_TOLERANCE));
 }
 
-/// A seek must not leave a hard waveform edge: the old audio fades out and the new fades in.
-#[test]
-fn rapid_seeks_leave_no_waveform_clicks() {
-    let mut h = harness(1.0);
+/// Plays the opus tone while seeking to each `(seconds, wait_ms)` in turn and returns the
+/// number of steps between samples that a 440 Hz sine of the captured peak cannot make.
+fn clicks_after_seeks(h: &mut Harness, seeks: &[(f64, u64)]) -> (usize, f32) {
     h.engine.load(1, opus(), false);
     h.wait_started(1);
     h.wait_capture_frames(RATE as usize / 2, 5);
     let before_seeks = h.capture.frames();
-    for secs in [1.0, 3.3, 2.1, 4.4, 1.7] {
-        h.engine.seek(Duration::from_secs_f64(secs));
-        std::thread::sleep(Duration::from_millis(150));
+    for &(to, wait_ms) in seeks {
+        h.engine.seek(Duration::from_secs_f64(to));
+        std::thread::sleep(Duration::from_millis(wait_ms));
     }
     h.wait_ended(1);
     let l = left(&h.capture.samples());
@@ -368,7 +372,40 @@ fn rapid_seeks_leave_no_waveform_clicks() {
         .windows(2)
         .filter(|w| (w[1] - w[0]).abs() > 2.0 * natural)
         .count();
-    assert_eq!(clicks, 0, "peak {peak}, natural step {natural}");
+    (clicks, peak)
+}
+
+/// A seek must not leave a hard waveform edge: the old audio fades out and the new fades in.
+#[test]
+fn rapid_seeks_leave_no_waveform_clicks() {
+    let mut h = harness(1.0);
+    let seeks = [(1.0, 150), (3.3, 150), (2.1, 150), (4.4, 150), (1.7, 150)];
+    let (clicks, peak) = clicks_after_seeks(&mut h, &seeks);
+    assert_eq!(clicks, 0, "peak {peak}");
+}
+
+/// Device blocks can be shorter than the 5 ms fade, so the fade-out spans callbacks.
+#[test]
+fn seeks_leave_no_clicks_with_128_frame_blocks() {
+    let mut h = harness_blocks(1.0, Some(128));
+    let seeks = [(1.0, 150), (3.3, 150), (2.1, 150), (4.4, 150), (1.7, 150)];
+    let (clicks, peak) = clicks_after_seeks(&mut h, &seeks);
+    assert_eq!(clicks, 0, "peak {peak}");
+}
+
+/// Seeks a few ms apart land while the previous seek is still fading in or out.
+#[test]
+fn back_to_back_seeks_leave_no_clicks() {
+    for block in [None, Some(128)] {
+        let mut h = harness_blocks(1.0, block);
+        let mut seeks = Vec::new();
+        for (i, wait) in [2u64, 3, 5, 2, 4, 3, 5, 2].into_iter().enumerate() {
+            seeks.push((1.0 + 0.37 * i as f64, wait));
+        }
+        seeks.push((2.0, 150));
+        let (clicks, peak) = clicks_after_seeks(&mut h, &seeks);
+        assert_eq!(clicks, 0, "block {block:?}, peak {peak}");
+    }
 }
 
 #[test]

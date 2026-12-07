@@ -56,6 +56,8 @@ pub enum OutputChoice {
         sample_rate: u32,
         speed: f32,
         sink: CaptureBuffer,
+        /// Frames per render call; `None` is 10 ms.
+        block_frames: Option<usize>,
     },
 }
 
@@ -128,7 +130,15 @@ impl AudioEngine {
                         sample_rate,
                         speed,
                         sink,
-                    } => Box::new(CaptureOutput::open(cb, &sh, sample_rate, speed, sink)),
+                        block_frames,
+                    } => Box::new(CaptureOutput::open(
+                        cb,
+                        &sh,
+                        sample_rate,
+                        speed,
+                        sink,
+                        block_frames,
+                    )),
                 };
                 let _ = init_tx.send(Ok(()));
                 supervise(output.as_mut(), &sup_rx, &sh, &sup_sink);

@@ -162,8 +162,12 @@ pub(crate) fn new_shared(ring_seconds: f32, debug: bool) -> (Arc<Shared>, Callba
         handoff,
         retire: ret_p,
         cur: None,
+        next: None,
         primed: false,
         fade_in_left: 0,
+        fade_out_left: 0,
+        fade_out_total: 1,
+        fade_out_gain: 1.0,
     };
     (shared, cb)
 }
@@ -176,9 +180,15 @@ pub(crate) struct Callback {
     retire: Producer<Box<Feed>>,
     /// Boxed so adopting and retiring a feed only move a pointer.
     cur: Option<Box<Feed>>,
+    /// Seek feed waiting for `cur` to finish fading out; set exactly while a fade-out runs.
+    next: Option<Box<Feed>>,
     primed: bool,
     /// Frames of the fade-in ramp still to apply after the feed became primed.
     fade_in_left: usize,
+    /// Frames of the fade-out still to render, its length when it began, and its start gain.
+    fade_out_left: usize,
+    fade_out_total: usize,
+    fade_out_gain: f32,
 }
 
 /// Frames in a fade ramp: 5 ms.
@@ -197,42 +207,91 @@ impl Callback {
         }
     }
 
+    /// Makes `feed` the current ring and acknowledges it to the decoder.
+    fn switch_to(&mut self, feed: Box<Feed>) {
+        let id = feed.id;
+        if let Some(old) = self.cur.replace(feed) {
+            self.retire(old);
+        }
+        if let Some(pending) = self.next.take() {
+            self.retire(pending);
+        }
+        self.primed = false;
+        self.fade_in_left = 0;
+        self.fade_out_left = 0;
+        self.shared.active_ring.store(id, Ordering::Release);
+    }
+
+    /// Renders one slice of the fade-out from the current ring, then switches to the pending
+    /// feed once the ramp is done, the ring is dry or playback paused. Returns frames written.
+    fn render_fade_out(&mut self, out: &mut [f32]) -> usize {
+        if self.shared.paused.load(Ordering::Relaxed) {
+            self.switch_pending();
+            return 0;
+        }
+        let vol = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
+        let (left, total, gain) = (self.fade_out_left, self.fade_out_total, self.fade_out_gain);
+        let Some(old) = self.cur.as_mut() else {
+            self.switch_pending();
+            return 0;
+        };
+        let n = old.cons.slots().min(left * 2).min(out.len() & !1) & !1;
+        if n > 0
+            && let Ok(chunk) = old.cons.read_chunk(n)
+        {
+            let (a, b) = chunk.as_slices();
+            for (i, (o, s)) in out.iter_mut().zip(a.iter().chain(b.iter())).enumerate() {
+                *o = *s * vol * gain * ((left - i / 2) as f32 / total as f32);
+            }
+            chunk.commit_all();
+            // Counted before the switch's ack: the decoder reads its position base after the
+            // ack and must see these frames as played by the old ring.
+            self.shared
+                .played
+                .fetch_add((n / 2) as u64, Ordering::Relaxed);
+        }
+        self.fade_out_left -= n / 2;
+        if self.fade_out_left == 0 || old.cons.slots() < 2 {
+            self.switch_pending();
+        }
+        n / 2
+    }
+
+    fn switch_pending(&mut self) {
+        if let Some(feed) = self.next.take() {
+            self.switch_to(feed);
+        }
+    }
+
     /// Fills `out` with interleaved stereo f32.
     pub fn render(&mut self, out: &mut [f32]) {
         let fade = fade_frames(self.shared.rate());
         let mut out = out;
         if let Some(feed) = self.handoff.take() {
-            let id = feed.id;
-            if feed.fade_prev
-                && self.primed
-                && !self.shared.paused.load(Ordering::Relaxed)
-                && let Some(old) = self.cur.as_mut()
-            {
-                let vol = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
-                let want = out.len() & !1;
-                let n = old.cons.slots().min(fade * 2).min(want) & !1;
-                if n > 0
-                    && let Ok(chunk) = old.cons.read_chunk(n)
-                {
-                    let (a, b) = chunk.as_slices();
-                    for (i, (o, s)) in out.iter_mut().zip(a.iter().chain(b.iter())).enumerate() {
-                        *o = *s * vol * (1.0 - (i / 2) as f32 / fade as f32);
-                    }
-                    chunk.commit_all();
-                    // Before the ack below: the decoder reads its position base after the ack
-                    // and must see these frames as played by the old ring.
-                    self.shared
-                        .played
-                        .fetch_add((n / 2) as u64, Ordering::Relaxed);
-                    out = &mut out[n..];
+            let paused = self.shared.paused.load(Ordering::Relaxed);
+            if feed.fade_prev && !paused && (self.next.is_some() || self.primed) {
+                if let Some(superseded) = self.next.replace(feed) {
+                    self.retire(superseded);
+                } else {
+                    // A seek during a fade-in leaves the old ring at its current gain.
+                    self.fade_out_gain = if self.fade_in_left > 0 {
+                        (fade.saturating_sub(self.fade_in_left) as f32 / fade as f32).min(1.0)
+                    } else {
+                        1.0
+                    };
+                    self.fade_out_left = fade;
+                    self.fade_out_total = fade;
                 }
+            } else {
+                self.switch_to(feed);
             }
-            if let Some(old) = self.cur.replace(feed) {
-                self.retire(old);
+        }
+        if self.next.is_some() {
+            let n = self.render_fade_out(out) * 2;
+            out = &mut out[n..];
+            if self.next.is_some() {
+                return;
             }
-            self.primed = false;
-            self.fade_in_left = 0;
-            self.shared.active_ring.store(id, Ordering::Release);
         }
 
         let Some(feed) = self.cur.as_mut() else {
@@ -324,6 +383,7 @@ impl CaptureOutput {
         rate: u32,
         speed: f32,
         sink: CaptureBuffer,
+        block_frames: Option<usize>,
     ) -> Self {
         shared.rate.store(rate, Ordering::Release);
         let speed = speed.max(0.01);
@@ -334,8 +394,9 @@ impl CaptureOutput {
         let thread = std::thread::Builder::new()
             .name("requiem-capture".into())
             .spawn(move || {
-                let block_frames = (rate / 100).max(1) as usize;
-                let period = Duration::from_secs_f64(0.01 / speed);
+                let block_frames = block_frames.unwrap_or((rate / 100) as usize).max(1);
+                let period =
+                    Duration::from_secs_f64(block_frames as f64 / f64::from(rate.max(1)) / speed);
                 let mut buf = vec![0.0f32; block_frames * 2];
                 let mut next = Instant::now();
                 let (lock, cv) = &*ctl2;
