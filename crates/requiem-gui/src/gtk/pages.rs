@@ -326,48 +326,41 @@ impl Bar {
         let s = setting.clone();
         let d = dragging.clone();
         seek.connect_change_value(move |_, _, value| {
-            if !s.get() {
-                d.set(true);
+            if !s.get() && d.get() {
                 ui::with(|ui| ui.preview_seek(value.clamp(0.0, 1.0)));
             }
             glib::Propagation::Proceed
         });
-        // The seek lands when the pointer lets go, as on macOS.
-        let release = gtk::GestureClick::new();
-        release.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // A wheel over the bar would move it with no press to start a drag or release to
+        // land it; the bar seeks only by pointer.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        wheel.connect_scroll(|_, _, _| glib::Propagation::Stop);
+        seek.add_controller(wheel);
+        // The seek lands when the pointer lets go, as on macOS. Raw events, not gestures: the
+        // scale claims the drag, which cancels any other gesture on it mid-press.
+        let pointer = gtk::EventControllerLegacy::new();
+        pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
         let d = dragging.clone();
         let sk = seek.downgrade();
-        release.connect_released(move |_, _, _, _| {
-            if let Some(sk) = sk.upgrade() {
-                d.set(false);
-                let v = sk.value();
-                ui::with(|ui| ui.seek_fraction(v));
+        pointer.connect_event(move |_, ev| {
+            match ev.event_type() {
+                gtk::gdk::EventType::ButtonPress | gtk::gdk::EventType::TouchBegin => d.set(true),
+                gtk::gdk::EventType::ButtonRelease
+                | gtk::gdk::EventType::TouchEnd
+                | gtk::gdk::EventType::TouchCancel => {
+                    if d.replace(false)
+                        && let Some(sk) = sk.upgrade()
+                    {
+                        let v = sk.value();
+                        ui::with(|ui| ui.seek_fraction(v));
+                    }
+                }
+                _ => {}
             }
+            glib::Propagation::Proceed
         });
-        let d = dragging.clone();
-        let sk = seek.downgrade();
-        release.connect_stopped(move |_| {
-            if d.replace(false)
-                && let Some(sk) = sk.upgrade()
-            {
-                let v = sk.value();
-                ui::with(|ui| ui.seek_fraction(v));
-            }
-        });
-        seek.add_controller(release);
-        let drag_end = gtk::GestureDrag::new();
-        drag_end.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let d = dragging.clone();
-        let sk = seek.downgrade();
-        drag_end.connect_drag_end(move |_, _, _| {
-            if d.replace(false)
-                && let Some(sk) = sk.upgrade()
-            {
-                let v = sk.value();
-                ui::with(|ui| ui.seek_fraction(v));
-            }
-        });
-        seek.add_controller(drag_end);
+        seek.add_controller(pointer);
         let s = setting.clone();
         volume.connect_value_changed(move |v| {
             if !s.get() {
